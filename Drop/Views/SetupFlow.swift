@@ -181,11 +181,25 @@ final class SetupFlow: ObservableObject {
     }
 
     /// The sign-in step came up. A browser already saved from before (setup run again) is checked right
-    /// away, so the step shows where things really stand.
+    /// away, so the step shows where things really stand. A browser that keeps its login behind the
+    /// keychain is not: checking it would pop macOS's password dialog just for opening setup, so it is
+    /// only remembered here and "Check Again" does the looking.
     func signInStepAppeared(config: Config, ytdlpPath: String?) {
         guard signInState == .idle, signInBrowser == .none, config.browser != .none else { return }
         signInBrowser = config.browser
+        guard !config.browser.usesKeychain else { return }
         checkSignIn(config: config, ytdlpPath: ytdlpPath)
+    }
+
+    /// Whether coming back to Drop (the app becoming active) may look for the login by itself. For a
+    /// keychain browser that look can raise macOS's password dialog, and the dialog itself deactivates
+    /// and reactivates Drop, so looking after every activation would loop it, above all after Deny. So
+    /// there it only happens when the user was sent off to sign in (`.notSignedIn`), never after a
+    /// blocked or failed read, and never before the first explicit check. Other browsers look whenever
+    /// there is something left to confirm.
+    nonisolated static func shouldRecheckOnActivation(state: SignInState, browser: BrowserSource) -> Bool {
+        guard browser != .none, state != .checking, state != .signedIn else { return false }
+        return browser.usesKeychain ? state == .notSignedIn : true
     }
 
     /// "Open Browser": opens YouTube's sign-in page in the browser Drop will read the login from (the
@@ -198,9 +212,11 @@ final class SetupFlow: ObservableObject {
         checkSignIn(config: config, ytdlpPath: ytdlpPath)
     }
 
-    /// "Check Again", and coming back to Drop from the browser.
-    func recheckSignIn(config: Config, ytdlpPath: String?) {
+    /// "Check Again" (`explicit`), and coming back to Drop from the browser (not explicit: see
+    /// `shouldRecheckOnActivation` for when that may look by itself).
+    func recheckSignIn(config: Config, ytdlpPath: String?, explicit: Bool) {
         guard signInBrowser != .none, signInState != .checking, signInState != .signedIn else { return }
+        if !explicit && !Self.shouldRecheckOnActivation(state: signInState, browser: signInBrowser) { return }
         checkSignIn(config: config, ytdlpPath: ytdlpPath)
     }
 
@@ -239,7 +255,9 @@ final class SetupFlow: ObservableObject {
     /// Leaving the step without a working sign-in leaves no cookie source behind.
     func leaveSignInStep(config: Config) {
         signInTask?.cancel()
-        if signInState != .signedIn && !isPreview { config.browser = .none }
+        // `.idle` with a browser saved is a keychain browser that was never re-checked: leaving it
+        // unchecked must not forget a sign-in that may well still work.
+        if signInState != .signedIn && signInState != .idle && !isPreview { config.browser = .none }
     }
 
     private func stopPreview() {
@@ -527,17 +545,22 @@ struct SetupOverlayView: View {
         // Back from the browser: look again.
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             flow.refreshDiskAccess()
-            flow.recheckSignIn(config: config, ytdlpPath: ytdlpPath)
+            flow.recheckSignIn(config: config, ytdlpPath: ytdlpPath, explicit: false)
         }
     }
 
     private var signInStatus: some View {
-        let name = (flow.signInBrowser == .none ? BrowserSource.forSignIn() : flow.signInBrowser).label
+        let browser = flow.signInBrowser == .none ? BrowserSource.forSignIn() : flow.signInBrowser
+        let name = browser.label
+        let keychainNote = "macOS will ask for your Mac's login password so Drop can read \(name)'s sign-in. Choose Always Allow so it only asks once."
         let line: (icon: String, text: String, color: Color)
         switch flow.signInState {
         case .idle:
-            line = ("", "Opens YouTube's sign-in page in \(name). Sign in there and Drop picks the login up from \(name). Drop never sees your password. macOS may ask to allow it.",
-                    .white.opacity(DesignTokens.Text.tertiary))
+            let intro = flow.signInBrowser == .none
+                ? "Opens YouTube's sign-in page in \(name). Sign in there and Drop picks the login up from \(name). Drop never sees your password."
+                : "\(name) is set up. Check Again to confirm you're still signed in. Drop never sees your password."
+            let note = browser.usesKeychain ? keychainNote : (flow.signInBrowser == .none ? "macOS may ask to allow it." : "")
+            line = ("", note.isEmpty ? intro : "\(intro) \(note)", .white.opacity(DesignTokens.Text.tertiary))
         case .checking:
             line = ("", "Looking for your YouTube sign-in in \(name)…", .white.opacity(DesignTokens.Text.secondary))
         case .signedIn:
@@ -547,6 +570,8 @@ struct SetupOverlayView: View {
         case .blocked:
             line = ("exclamationmark.triangle.fill", flow.signInBrowser == .safari
                     ? "macOS is blocking Safari's login. Allow Drop in Full Disk Access, reopen Drop, then check again."
+                    : browser.usesKeychain
+                    ? "macOS didn't let Drop read \(name)'s sign-in. If it asked for your Mac's password, enter it and choose Always Allow, then press Check Again."
                     : "macOS didn't let Drop read \(name)'s login. Allow it when asked, then check again.",
                     DesignTokens.Accent.warning)
         case .failed(let reason):
@@ -579,7 +604,7 @@ struct SetupOverlayView: View {
             }
             if flow.signInBrowser != .none && flow.signInState != .signedIn && !checking {
                 GlassButton(label: "Check Again", icon: "arrow.clockwise", tint: .white, fitContent: true) {
-                    flow.recheckSignIn(config: config, ytdlpPath: ytdlpPath)
+                    flow.recheckSignIn(config: config, ytdlpPath: ytdlpPath, explicit: true)
                 }
             }
         }
@@ -591,7 +616,9 @@ struct SetupOverlayView: View {
         VStack(alignment: .leading, spacing: 12) {
             summaryRow("Tools", value: essentialsReady ? "Ready" : "Still downloading", good: essentialsReady)
             summaryRow("Full Disk Access", value: flow.diskAccessGranted ? "Allowed" : "Not allowed", good: flow.diskAccessGranted)
-            summaryRow("YouTube sign-in", value: flow.signInState == .signedIn ? flow.signInBrowser.label : "Not set up", good: flow.signInState == .signedIn)
+            let savedUnchecked = flow.signInState == .idle && flow.signInBrowser != .none
+            summaryRow("YouTube sign-in", value: flow.signInState == .signedIn ? flow.signInBrowser.label : (savedUnchecked ? "\(flow.signInBrowser.label) (saved)" : "Not set up"),
+                       good: flow.signInState == .signedIn || savedUnchecked)
         }
     }
 

@@ -2855,7 +2855,8 @@ struct ContentView: View {
                 // info dict into a full-playlist download.
                 let infoJSONCachePath = manager.cachedInfoJSONWritePath(for: url)
                 var analyzeArgs = [
-                    "--no-warnings", "--no-download",
+                    // --ignore-config: a user's own yt-dlp config must never change what Drop runs.
+                    "--ignore-config", "--no-warnings", "--no-download",
                     // --print (used below) implies --simulate, and yt-dlp's
                     // --write-info-json write is gated on `not simulate` --
                     // so without --no-simulate here, --write-info-json was
@@ -2880,16 +2881,13 @@ struct ContentView: View {
                     "--write-info-json",
                     "-o", infoJSONCachePath
                 ]
-                // Browser cookies are NOT part of the first attempt. Reading a Chromium
-                // browser's cookies (Chrome, Brave, Edge...) makes macOS ask for the login
-                // keychain password so yt-dlp can open "<Browser> Safe Storage", and doing that
-                // on every analyze prompted users constantly, on videos that never needed a
-                // sign-in. So the anonymous attempt runs first; only when YouTube's sign-in gate
-                // (age gate / "confirm you're not a bot") stops it do we run the SAME command
-                // again with the saved browser's cookies. Signed-in requests also see a larger
-                // format list than anonymous ones (YouTube omits its 4K+ streams from the
-                // anonymous list for some videos), but that is a small cost next to a keychain
-                // prompt per video. The download call applies the same cookie source (ytArgs).
+                // Browser cookies are NOT part of the first attempt. The anonymous attempt runs
+                // first; only when YouTube's sign-in gate (age gate / "confirm you're not a bot")
+                // stops it do we run the SAME command again with the saved browser's cookies. That
+                // keeps the user's account out of every ordinary request, and spares Safari's
+                // Full Disk Access read. (Signed-in requests also see a larger format list than
+                // anonymous ones -- YouTube omits its 4K+ streams from the anonymous list for some
+                // videos -- which is a small cost.) The download call applies the same rule.
                 let cookieBrowser = DispatchQueue.main.sync { self.config.browser }
                 analyzeArgs += manager.jsRuntimeArgs
                 // Reuse a fresh cached info-json (written by a prior analyze of
@@ -2960,8 +2958,8 @@ struct ContentView: View {
                 }
                 guard var primary = runPrimaryAnalyze(analyzeArgs) else { group.leave(); return }
                 // Anonymous attempt stopped by the sign-in gate and a browser is saved: run the
-                // same command again WITH its cookies. This is the only analyze run that can
-                // touch the keychain; its output and stderr replace the anonymous attempt's, so
+                // same command again WITH its cookies. This is the only analyze run that reads
+                // browser cookies; its output and stderr replace the anonymous attempt's, so
                 // the cookie-blocked / sign-in failure handling below sees what the cookie run said.
                 if primary.output.isEmpty, cookieBrowser != .none,
                    SignInGate.detect(in: primary.stderr) != nil {
@@ -2983,7 +2981,7 @@ struct ContentView: View {
                     let proc2 = Process()
                     proc2.executableURL = URL(fileURLWithPath: ytdlp)
                     var fallbackArgs = [
-                        "--no-warnings", "--no-download",
+                        "--ignore-config", "--no-warnings", "--no-download",
                         // Same --no-simulate fix as the primary analyze call
                         // above -- otherwise this fallback's --write-info-json
                         // is silently a no-op too.

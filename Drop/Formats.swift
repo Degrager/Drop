@@ -420,7 +420,11 @@ enum VideoQuality: String, CaseIterable, Identifiable {
 }
 
 enum BrowserSource: String, CaseIterable, Identifiable {
-    case none, safari, chrome, firefox, brave, edge
+    // Only browsers whose cookies can be read WITHOUT the macOS keychain. Chromium browsers (Chrome,
+    // Brave, Edge, Arc...) are deliberately absent: yt-dlp decrypts their cookies with a key it asks the
+    // login keychain for, which shows the user a password dialog. A saved value of "chrome" from an
+    // older version no longer decodes (`BrowserSource(rawValue:) ?? .none`), so it simply means "none".
+    case none, safari, firefox
     var id: String { rawValue }
     var label: String {
         switch self {
@@ -437,10 +441,7 @@ enum BrowserSource: String, CaseIterable, Identifiable {
         switch self {
         case .none:   return nil
         case .safari: return "com.apple.Safari"
-        case .chrome: return "com.google.Chrome"
         case .firefox: return "org.mozilla.firefox"
-        case .brave:  return "com.brave.Browser"
-        case .edge:   return "com.microsoft.edgemac"
         }
     }
 
@@ -451,23 +452,6 @@ enum BrowserSource: String, CaseIterable, Identifiable {
     var isInstalled: Bool {
         guard let id = bundleIdentifier else { return false }
         return NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) != nil
-    }
-
-    /// Picks a cookie source automatically so authenticated-only formats
-    /// (notably YouTube's 4K+ streams, which its anonymous format list
-    /// omits entirely for many videos -- see sourceMaxHeight detection in
-    /// analyzeURL) are available without the user ever opening a settings
-    /// screen. Safari is tried last on purpose: its cookie DB requires
-    /// Full Disk Access and is frequently reported locked by macOS (see
-    /// the existing .setCookieNone fix path above, which exists
-    /// specifically for that failure) -- Chromium-family browsers store
-    /// cookies in a far more reliably-readable format. Falls through to
-    /// .none (anonymous) only if nothing supported is installed.
-    static func autoDetected() -> BrowserSource {
-        for candidate: BrowserSource in [.chrome, .edge, .brave, .firefox, .safari] where candidate.isInstalled {
-            return candidate
-        }
-        return .none
     }
 }
 
@@ -531,8 +515,16 @@ extension BrowserSource {
         allCases.first { $0.bundleIdentifier == bundleIdentifier }
     }
 
-    /// The browser the sign-in uses: the Mac's default one when Drop can read its login, otherwise Safari
-    /// (always installed). One decision for the user instead of a list to choose from.
+    /// True when the Mac's default browser is one Drop cannot read a login from (Chrome, Brave, Edge, Arc,
+    /// anything but Safari and Firefox). Sign-in then goes through Safari instead.
+    static var defaultBrowserCannotBeRead: Bool {
+        guard let app = NSWorkspace.shared.urlForApplication(toOpen: URL(string: "https://www.youtube.com")!),
+              let id = Bundle(url: app)?.bundleIdentifier else { return false }
+        return matching(bundleIdentifier: id) == nil
+    }
+
+    /// The browser the sign-in uses: the Mac's default one when Drop can read its login (Safari or
+    /// Firefox), otherwise Safari (always installed). One decision for the user instead of a list.
     static func forSignIn() -> BrowserSource {
         if let app = NSWorkspace.shared.urlForApplication(toOpen: URL(string: "https://www.youtube.com")!),
            let id = Bundle(url: app)?.bundleIdentifier, let match = matching(bundleIdentifier: id) {
@@ -591,7 +583,7 @@ enum YouTubeSignIn {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: ytdlpPath)
         // A one-result search: the cheapest run that still loads the browser's cookies and saves them on exit.
-        process.arguments = browser.cookieArgs + ["--cookies", file.path, "--skip-download", "--flat-playlist",
+        process.arguments = ["--ignore-config"] + browser.cookieArgs + ["--cookies", file.path, "--skip-download", "--flat-playlist",
                                                   "--playlist-items", "1", "--socket-timeout", "15", "--no-warnings", "-q", "ytsearch1:test"]
         let errors = Pipe()
         process.standardError = errors

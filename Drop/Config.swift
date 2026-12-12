@@ -101,8 +101,8 @@ class Config: ObservableObject {
         // cookie DB to read it) the first time ANYONE clicked Download -- a bewildering, unasked-
         // for permission prompt from a button that has nothing to do with another app's
         // credentials, not a Dev-tooling issue. Defaulting to .none here is the fix: cookies are
-        // opt-in only now, via whatever explicit control reaches this setting (none currently
-        // does -- autoDetected() is kept on BrowserSource for if/when one is added deliberately).
+        // opt-in only now, via the setup screen's sign-in step. (Chromium browsers were later removed
+        // from BrowserSource entirely for the same reason: they can only be read through the keychain.)
         browser = BrowserSource(rawValue: UserDefaults.standard.string(forKey: browserKey) ?? "") ?? .none
         // Defaults to Off (not H.264) the first time this has ever run -- the user's explicit
         // choice ("if never been selected before it should default to off"). Any later card's

@@ -561,7 +561,7 @@ final class SignInGateTests: XCTestCase {
 
     func testTheSummaryAsksForCookiesOnlyWhenNoneAreInUse() {
         XCTAssertFalse(SignInGate.ageRestricted.summary(usingBrowser: .none).contains("Chrome"))
-        XCTAssertTrue(SignInGate.ageRestricted.summary(usingBrowser: .chrome).contains("Sign in to YouTube in Chrome"))
+        XCTAssertTrue(SignInGate.ageRestricted.summary(usingBrowser: .safari).contains("Sign in to YouTube in Safari"))
         XCTAssertTrue(SignInGate.botCheck.summary(usingBrowser: .firefox).contains("Firefox"))
     }
 
@@ -675,12 +675,37 @@ final class YouTubeSignInTests: XCTestCase {
 
     func testTheSignInBrowserIsMatchedByBundleIdentifier() {
         XCTAssertEqual(BrowserSource.matching(bundleIdentifier: "com.apple.Safari"), .safari)
-        XCTAssertEqual(BrowserSource.matching(bundleIdentifier: "com.google.Chrome"), .chrome)
         XCTAssertEqual(BrowserSource.matching(bundleIdentifier: "org.mozilla.firefox"), .firefox)
     }
 
     func testABrowserDropCannotReadIsNotMatched() {
         XCTAssertNil(BrowserSource.matching(bundleIdentifier: "company.thebrowser.Browser"))
+        // Chromium browsers can only be read through the macOS keychain, so they are never matched.
+        for chromium in ["com.google.Chrome", "com.brave.Browser", "com.microsoft.edgemac", "org.chromium.Chromium"] {
+            XCTAssertNil(BrowserSource.matching(bundleIdentifier: chromium), chromium)
+        }
         XCTAssertNil(BrowserSource.matching(bundleIdentifier: ""))
+    }
+}
+
+final class NoKeychainBrowserTests: XCTestCase {
+    func testOnlySafariAndFirefoxCanBeACookieSource() {
+        XCTAssertEqual(BrowserSource.allCases.map(\.rawValue).sorted(), ["firefox", "none", "safari"])
+    }
+
+    func testASavedChromiumChoiceFromAnOlderVersionBecomesNone() {
+        // Config decodes the stored string exactly like this.
+        for old in ["chrome", "brave", "edge"] {
+            XCTAssertEqual(BrowserSource(rawValue: old) ?? .none, .none, old)
+        }
+    }
+
+    func testNoCookieSourceMakesYtDlpUseAKeychainBackedBrowser() {
+        for browser in BrowserSource.allCases {
+            let args = browser.cookieArgs.joined(separator: " ").lowercased()
+            for chromium in ["chrome", "brave", "edge", "chromium", "vivaldi", "opera"] {
+                XCTAssertFalse(args.contains(chromium), "\(browser) -> \(args)")
+            }
+        }
     }
 }

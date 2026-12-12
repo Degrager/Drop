@@ -1503,7 +1503,9 @@ class DownloadManager: ObservableObject {
             // Use yt-dlp directly — no shell, no quoting issues with paths/URLs
             proc.executableURL = URL(fileURLWithPath: ytdlp)
 
-            var ytArgs: [String] = []
+            // --ignore-config: a user's own yt-dlp config file must never change what Drop runs (a
+            // `--cookies-from-browser` line in it would read browser cookies on every download).
+            var ytArgs: [String] = ["--ignore-config"]
 
             // If Analyze already extracted this exact URL recently, feed its
             // cached info dict straight in via --load-info-json instead of
@@ -1600,7 +1602,7 @@ class DownloadManager: ObservableObject {
                 } else {
                     let nameProc = Process()
                     nameProc.executableURL = URL(fileURLWithPath: ytdlp)
-                    var nameArgs = ["--no-warnings", "--no-download", "--print", "filename",
+                    var nameArgs = ["--ignore-config", "--no-warnings", "--no-download", "--print", "filename",
                                      "-o", "%(title)s", "--no-playlist", "--impersonate", "chrome"]
                     nameArgs += self.jsRuntimeArgs
                     nameArgs.append(url)
@@ -2014,7 +2016,7 @@ class DownloadManager: ObservableObject {
                         if cookiesUnreadable {
                             let browser = config.browser
                             self.withDownload(downloadID) {
-                                $0.errorMessage = "Couldn't read \(browser.label)'s sign-in. If macOS asked for your Mac's password, enter it and choose Always Allow, then try again."
+                                $0.errorMessage = "Couldn't read \(browser.label)'s sign-in. Check Full Disk Access and that you're signed in, then try again."
                                 $0.fixHint = nil
                                 $0.fixAction = .useBrowserCookies
                             }

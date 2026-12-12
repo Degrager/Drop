@@ -536,7 +536,12 @@ struct SetupOverlayView: View {
         let line: (icon: String, text: String, color: Color)
         switch flow.signInState {
         case .idle:
-            line = ("", "Opens YouTube's sign-in page in \(name). Sign in there and Drop picks the login up from \(name). Drop never sees your password. macOS may ask to allow it.",
+            // Drop can only read a login from Safari or Firefox (Chromium browsers would need the macOS
+            // keychain), so say why it is not the user's own browser that opens.
+            let why = flow.signInBrowser == .none && BrowserSource.defaultBrowserCannotBeRead
+                ? " Drop can only read a sign-in from Safari or Firefox, so it opens \(name) even though it isn't your default browser."
+                : ""
+            line = ("", "Opens YouTube's sign-in page in \(name). Sign in there and Drop picks the login up from \(name). Drop never sees your password.\(why)",
                     .white.opacity(DesignTokens.Text.tertiary))
         case .checking:
             line = ("", "Looking for your YouTube sign-in in \(name)…", .white.opacity(DesignTokens.Text.secondary))

@@ -725,3 +725,22 @@ final class SignInKeychainPromptTests: XCTestCase {
         }
     }
 }
+
+final class KeychainRefusalTests: XCTestCase {
+    // What yt-dlp prints on macOS when the keychain says no (Deny, locked or missing login keychain).
+    private let denied = "WARNING: find-generic-password failed\nWARNING: cannot decrypt v10 cookies: no key found"
+
+    func testARefusedKeychainReadIsRecognizedFromYtDlpsWarnings() {
+        XCTAssertTrue(YouTubeSignIn.keychainReadFailed(denied))
+        XCTAssertTrue(YouTubeSignIn.keychainReadFailed("WARNING: cannot decrypt v10 cookies: no key found"))
+    }
+
+    func testOrdinaryOutputIsNotARefusal() {
+        XCTAssertFalse(YouTubeSignIn.keychainReadFailed(""))
+        XCTAssertFalse(YouTubeSignIn.keychainReadFailed("ERROR: [youtube] abc: Sign in to confirm your age."))
+    }
+
+    func testTheSharedCookiesBlockedCheckAlsoCatchesIt() {
+        XCTAssertTrue(ytdlpCookiesBlocked(denied))
+    }
+}

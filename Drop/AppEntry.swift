@@ -340,6 +340,7 @@ struct DropApp: App {
     // an @AppStorage binding at this scope stays in sync with it automatically,
     // there's no need to reach into ContentView's own state to toggle it from here.
     @AppStorage("sidebarCollapsed") private var sidebarCollapsedByUser = false
+    @ObservedObject private var youTubeAccount = YouTubeAccount.shared
 
     var body: some Scene {
         WindowGroup {
@@ -348,6 +349,8 @@ struct DropApp: App {
         .commands {
             CommandGroup(after: .appInfo) {
                 Button("Set Up Drop…") { SetupFlow.shared.present() }
+                Button("Sign Out of YouTube") { YouTubeAccount.shared.signOut() }
+                    .disabled(!youTubeAccount.isSignedIn)
             }
             CommandGroup(after: .sidebar) {
                 Button("Toggle Sidebar") { sidebarCollapsedByUser.toggle() }

@@ -59,6 +59,9 @@ class Config: ObservableObject {
     @Published var browser: BrowserSource {
         didSet { if persists { UserDefaults.standard.set(browser.rawValue, forKey: browserKey) } }
     }
+    /// Where yt-dlp gets a YouTube login from, when one is needed: Drop's own sign-in if it has one,
+    /// otherwise a browser saved by an older version.
+    var cookieSource: BrowserSource { DropCookieJar.exists ? .drop : browser }
     @Published var reencodeCodec: ReencodeCodec {
         didSet { if persists { UserDefaults.standard.set(reencodeCodec.rawValue, forKey: reencodeCodecKey) } }
     }

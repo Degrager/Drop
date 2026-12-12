@@ -425,6 +425,9 @@ enum BrowserSource: String, CaseIterable, Identifiable {
     // login keychain for, which shows the user a password dialog. A saved value of "chrome" from an
     // older version no longer decodes (`BrowserSource(rawValue:) ?? .none`), so it simply means "none".
     case none, safari, firefox
+    /// Drop's own sign-in window (see WebSignIn.swift): the login lives in a cookie file only Drop reads.
+    /// Never saved as `Config.browser`; it is used whenever that file exists (`Config.cookieSource`).
+    case drop
     var id: String { rawValue }
     var label: String {
         switch self {
@@ -433,13 +436,16 @@ enum BrowserSource: String, CaseIterable, Identifiable {
         }
     }
     var cookieArgs: [String] {
-        guard self != .none else { return [] }
-        return ["--cookies-from-browser", rawValue]
+        switch self {
+        case .none:   return []
+        case .drop:   return ["--cookies", DropCookieJar.url.path]
+        default:      return ["--cookies-from-browser", rawValue]
+        }
     }
 
     private var bundleIdentifier: String? {
         switch self {
-        case .none:   return nil
+        case .none, .drop: return nil
         case .safari: return "com.apple.Safari"
         case .firefox: return "org.mozilla.firefox"
         }
@@ -498,10 +504,11 @@ enum SignInGate: Equatable {
     /// there but YouTube still refused it, so the advice is to check the account, not to add cookies.
     func summary(usingBrowser browser: BrowserSource) -> String {
         switch (self, browser) {
+        // The bot check is not about an account, so it never sends the user to sign in.
+        case (.botCheck, _):          return "YouTube wants a human check first. Try again in a moment."
         case (.ageRestricted, .none): return "Age-restricted. YouTube only plays this for a signed-in account."
-        case (.botCheck, .none):      return "YouTube wants a signed-in session before it opens this video."
+        case (.ageRestricted, .drop): return "Age-restricted, and YouTube still won't play it for this account."
         case (.ageRestricted, _):     return "Age-restricted. Sign in to YouTube in \(browser.label), then try again."
-        case (.botCheck, _):          return "YouTube wants a signed-in session. Sign in in \(browser.label), then try again."
         }
     }
 }

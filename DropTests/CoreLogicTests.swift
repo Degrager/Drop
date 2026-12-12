@@ -562,7 +562,11 @@ final class SignInGateTests: XCTestCase {
     func testTheSummaryAsksForCookiesOnlyWhenNoneAreInUse() {
         XCTAssertFalse(SignInGate.ageRestricted.summary(usingBrowser: .none).contains("Chrome"))
         XCTAssertTrue(SignInGate.ageRestricted.summary(usingBrowser: .safari).contains("Sign in to YouTube in Safari"))
-        XCTAssertTrue(SignInGate.botCheck.summary(usingBrowser: .firefox).contains("Firefox"))
+        // The bot check is not about an account, so it never mentions signing in.
+        for browser in BrowserSource.allCases {
+            XCTAssertFalse(SignInGate.botCheck.summary(usingBrowser: browser).lowercased().contains("sign in"), "\(browser)")
+        }
+        XCTAssertTrue(SignInGate.ageRestricted.summary(usingBrowser: .drop).contains("this account"))
     }
 
     /// The card sizes its capsule to the message's single-line width, so a long one widened the whole
@@ -690,7 +694,7 @@ final class YouTubeSignInTests: XCTestCase {
 
 final class NoKeychainBrowserTests: XCTestCase {
     func testOnlySafariAndFirefoxCanBeACookieSource() {
-        XCTAssertEqual(BrowserSource.allCases.map(\.rawValue).sorted(), ["firefox", "none", "safari"])
+        XCTAssertEqual(BrowserSource.allCases.map(\.rawValue).sorted(), ["drop", "firefox", "none", "safari"])
     }
 
     func testASavedChromiumChoiceFromAnOlderVersionBecomesNone() {
@@ -707,5 +711,82 @@ final class NoKeychainBrowserTests: XCTestCase {
                 XCTAssertFalse(args.contains(chromium), "\(browser) -> \(args)")
             }
         }
+    }
+}
+
+// MARK: - Drop's own YouTube sign-in
+
+final class DropSignInTests: XCTestCase {
+    private func cookie(_ name: String, domain: String, httpOnly: Bool = false, secure: Bool = true,
+                        value: String = "v", expires: Date? = Date().addingTimeInterval(100 * 86_400)) -> HTTPCookie {
+        var props: [HTTPCookiePropertyKey: Any] = [.name: name, .value: value, .domain: domain, .path: "/"]
+        if secure { props[.secure] = "TRUE" }
+        if httpOnly { props[HTTPCookiePropertyKey("HttpOnly")] = "TRUE" }
+        if let expires { props[.expires] = expires }
+        return HTTPCookie(properties: props)!
+    }
+
+    func testTheExportedFileIsReadBackAsASignedInSession() {
+        let login = cookie("LOGIN_INFO", domain: ".youtube.com", httpOnly: true)
+        let text = NetscapeCookies.make(from: [login, cookie("PREF", domain: ".youtube.com")])
+        XCTAssertTrue(text.hasPrefix("# Netscape HTTP Cookie File"))
+        // (Foundation caps a cookie's expiry at about 400 days, so compare with what the cookie really holds.)
+        let expiry = Int(login.expiresDate!.timeIntervalSince1970)
+        XCTAssertTrue(text.contains("#HttpOnly_.youtube.com\tTRUE\t/\tTRUE\t\(expiry)\tLOGIN_INFO\tv"))
+        // yt-dlp's own check (the one Drop uses to validate a file) agrees it holds a login.
+        XCTAssertTrue(YouTubeSignIn.hasLoginCookies(in: text))
+    }
+
+    func testOnlyGoogleAndYouTubeCookiesAreKept() {
+        let text = NetscapeCookies.make(from: [cookie("SAPISID", domain: ".google.com"), cookie("tracker", domain: ".example.com")])
+        XCTAssertTrue(text.contains("SAPISID"))
+        XCTAssertFalse(text.contains("tracker"))
+    }
+
+    func testASessionCookieGetsAnExpiryAndAnAnonymousVisitorIsNotSignedIn() {
+        let now = Date(timeIntervalSince1970: 1_000_000_000)
+        let text = NetscapeCookies.make(from: [cookie("VISITOR_INFO1_LIVE", domain: ".youtube.com", expires: nil)], now: now)
+        XCTAssertTrue(text.contains("\t\(1_000_000_000 + 7 * 86_400)\t"))
+        XCTAssertFalse(NetscapeCookies.hasLogin([cookie("VISITOR_INFO1_LIVE", domain: ".youtube.com")]))
+        XCTAssertTrue(NetscapeCookies.hasLogin([cookie("SAPISID", domain: ".google.com")]))
+        XCTAssertFalse(NetscapeCookies.hasLogin([cookie("SAPISID", domain: ".google.com", value: "")]))
+    }
+
+    func testTheJarIsPrivateAndARunCopyMergesBackOnlyAGoodLogin() throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("drop-test-\(UUID().uuidString).txt")
+        DropCookieJar.overrideURL = file
+        defer { DropCookieJar.overrideURL = nil; try? FileManager.default.removeItem(at: file) }
+
+        let good = NetscapeCookies.make(from: [cookie("SAPISID", domain: ".google.com")])
+        try DropCookieJar.write(good)
+        let mode = (try FileManager.default.attributesOfItem(atPath: file.path)[.posixPermissions] as? NSNumber)?.intValue
+        XCTAssertEqual(mode, 0o600)
+
+        // A run works on its own copy...
+        let run = CookieRun(source: .drop)
+        XCTAssertEqual(run.args.first, "--cookies")
+        XCTAssertNotEqual(run.args.last, file.path)
+        // ...a run that lost the login must not overwrite a good file...
+        try "# Netscape HTTP Cookie File\n".write(toFile: run.args.last!, atomically: true, encoding: .utf8)
+        run.finish(keepChanges: true)
+        XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), good)
+        // ...and signing out while a run was going is not undone by it.
+        let second = CookieRun(source: .drop)
+        DropCookieJar.delete()
+        second.finish(keepChanges: true)
+        XCTAssertFalse(DropCookieJar.exists)
+    }
+
+    func testWithoutAJarARunUsesNoCookiesAtAll() {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("drop-missing-\(UUID().uuidString).txt")
+        DropCookieJar.overrideURL = file
+        defer { DropCookieJar.overrideURL = nil }
+        XCTAssertEqual(CookieRun(source: .drop).args, [])
+        XCTAssertEqual(CookieRun(source: .none).args, [])
+        XCTAssertEqual(CookieRun(source: .safari).args, ["--cookies-from-browser", "safari"])
+    }
+
+    func testFirstRunSetupIsOnlyWelcomeAndTools() {
+        XCTAssertEqual(SetupFlow.Step.firstRun, [.welcome, .tools])
     }
 }

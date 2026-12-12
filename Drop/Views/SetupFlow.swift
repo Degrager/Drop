@@ -20,7 +20,12 @@ enum FullDiskAccess {
 final class SetupFlow: ObservableObject {
     static let shared = SetupFlow()
 
-    enum Step: Int, CaseIterable { case welcome, tools, diskAccess, signIn, done }
+    /// First-run setup is just `welcome` and `tools`. `signIn` is only the fallback screen behind the
+    /// sign-in window's "Use Safari instead" (see `presentSignIn`), never part of setup.
+    enum Step: Int, CaseIterable {
+        case welcome, tools, signIn
+        static let firstRun: [Step] = [.welcome, .tools]
+    }
 
     @Published private(set) var isPresented = false
     @Published private(set) var step: Step = .tools
@@ -89,34 +94,16 @@ final class SetupFlow: ObservableObject {
 
     #if DEV_BUILD
     /// The Dev tab's "run it for real": makes this Mac look like it has never run Drop, then shows the
-    /// real screen. Setup is forgotten, the tools are deleted and downloaded again, Full Disk Access is
-    /// revoked for this app (macOS's own `tccutil`, so Settings shows it switched off), and the YouTube
+    /// real screen. Setup is forgotten, the tools are deleted and downloaded again, and any YouTube
     /// sign-in is cleared. Every step then reports its true state.
     func startFresh(config: Config, manager: DownloadManager) {
         let defaults = UserDefaults.standard
         defaults.removeObject(forKey: Self.completedVersionKey)
         config.browser = .none
-        revokeFullDiskAccess(logTo: manager)
+        DropCookieJar.delete()
+        YouTubeAccount.shared.refresh()
         manager.resetToolsForFreshInstall()
         present()
-    }
-
-    private func revokeFullDiskAccess(logTo manager: DownloadManager) {
-        guard let bundleID = Bundle.main.bundleIdentifier else { return }
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/tccutil")
-        process.arguments = ["reset", "SystemPolicyAllFiles", bundleID]
-        process.standardOutput = FileHandle.nullDevice
-        process.standardError = FileHandle.nullDevice
-        // Not waited on (this runs on the main thread): the step re-checks once the reset has landed.
-        process.terminationHandler = { finished in
-            let status = finished.terminationStatus
-            Task { @MainActor in
-                manager.appendLog("Dev: Full Disk Access reset for \(bundleID) (tccutil exit \(status))")
-                SetupFlow.shared.refreshDiskAccess()
-            }
-        }
-        do { try process.run() } catch { manager.appendLog("Dev: could not run tccutil: \(error.localizedDescription)") }
     }
     #endif
 
@@ -156,9 +143,10 @@ final class SetupFlow: ObservableObject {
 
     func advance() {
         if toolsOnly || signInOnly { return finish() }
-        guard let next = Step(rawValue: step.rawValue + 1) else { return finish() }
-        withAnimation(.easeInOut(duration: 0.25)) { step = next }
-        if next == .diskAccess { refreshDiskAccess() }
+        switch step {
+        case .welcome: withAnimation(.easeInOut(duration: 0.25)) { step = .tools }
+        case .tools, .signIn: finish()
+        }
     }
 
     func finish() {
@@ -276,9 +264,7 @@ struct SetupOverlayView: View {
                 switch flow.step {
                 case .welcome:    welcomeBody
                 case .tools:      toolsBody
-                case .diskAccess: diskAccessBody
                 case .signIn:     signInBody
-                case .done:       doneBody
                 }
             }
             .frame(maxWidth: .infinity, minHeight: 170, alignment: .topLeading)
@@ -292,7 +278,7 @@ struct SetupOverlayView: View {
     private var header: some View {
         HStack(spacing: 6) {
             if !flow.toolsOnly && !flow.signInOnly {
-                ForEach(SetupFlow.Step.allCases, id: \.rawValue) { step in
+                ForEach(SetupFlow.Step.firstRun, id: \.rawValue) { step in
                     Capsule()
                         .fill(step.rawValue <= flow.step.rawValue ? DesignTokens.Accent.primary : Color.white.opacity(0.14))
                         .frame(width: step == flow.step ? 22 : 12, height: 4)
@@ -307,7 +293,7 @@ struct SetupOverlayView: View {
             Spacer()
             // Setup itself cannot be skipped. Only the preview can be closed early, since it is not
             // the real thing; the optional steps have their own "Skip for Now".
-            if flow.isPreview && flow.step != .done {
+            if flow.isPreview {
                 Button("Close Preview") { flow.finish() }
                     .buttonStyle(.plain)
                     .font(.appMono(size: 10.5, weight: .medium))
@@ -320,7 +306,7 @@ struct SetupOverlayView: View {
         HStack(alignment: .top, spacing: 14) {
             Image(systemName: icon)
                 .font(.appMono(size: 18, weight: .semibold))
-                .foregroundColor(flow.step == .done ? DesignTokens.Accent.success : DesignTokens.Accent.primaryLight)
+                .foregroundColor(DesignTokens.Accent.primaryLight)
                 .frame(width: 40, height: 40)
                 .background(Circle().fill(Color.white.opacity(0.06)))
                 .accessibilityHidden(true)
@@ -340,9 +326,7 @@ struct SetupOverlayView: View {
         switch flow.step {
         case .welcome:    return "drop.fill"
         case .tools:      return "arrow.down.circle"
-        case .diskAccess: return "lock.shield"
         case .signIn:     return "person.crop.circle"
-        case .done:       return "checkmark.circle.fill"
         }
     }
 
@@ -350,23 +334,17 @@ struct SetupOverlayView: View {
         switch flow.step {
         case .welcome:    return "Welcome to Drop"
         case .tools:      return "Get Drop ready"
-        case .diskAccess: return "Full Disk Access"
         case .signIn:     return "Sign in to YouTube"
-        case .done:       return "You're all set"
         }
     }
 
     private var subtitle: String {
         switch flow.step {
-        case .welcome:    return "Download and convert video and audio from YouTube, SoundCloud, TikTok and more. A quick setup comes first."
+        case .welcome:    return "Download and convert video and audio from YouTube, SoundCloud, TikTok and more."
         case .tools:      return flow.toolsOnly
                             ? "Some of Drop's tools are missing. It downloads them again."
                             : "Drop downloads the tools it works with. This happens once."
-        case .diskAccess: return "Optional. It lets Drop read Safari's YouTube sign-in. Skip it if you don't use Safari."
-        case .signIn:     return flow.signInOnly
-                            ? "YouTube only plays this for a signed-in account. Once you're signed in, Drop opens the links it stopped on again."
-                            : "Optional. Age-restricted videos only play for a signed-in account."
-        case .done:       return "Here's what's ready. Everything here can be changed later."
+        case .signIn:     return "YouTube only plays this age-restricted video for a signed-in account. Once you're signed in with Safari or Firefox, Drop opens the links it stopped on again."
         }
     }
 
@@ -374,9 +352,7 @@ struct SetupOverlayView: View {
 
     private var welcomeBody: some View {
         VStack(alignment: .leading, spacing: 14) {
-            welcomeRow(icon: "arrow.down.circle", title: "Get the tools", detail: "yt-dlp, ffmpeg and deno, downloaded for you")
-            welcomeRow(icon: "lock.shield", title: "Full Disk Access", detail: "Optional. Lets Drop read Safari's YouTube sign-in")
-            welcomeRow(icon: "person.crop.circle", title: "YouTube sign-in", detail: "Optional. Opens age-restricted videos")
+            welcomeRow(icon: "arrow.down.circle", title: "Get the tools", detail: "yt-dlp, ffmpeg and deno, downloaded once")
         }
     }
 
@@ -487,33 +463,6 @@ struct SetupOverlayView: View {
             .frame(width: 48, alignment: .trailing)
     }
 
-    // MARK: Step 2: Full Disk Access
-
-    private var diskAccessBody: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack(spacing: 8) {
-                Image(systemName: flow.diskAccessGranted ? "checkmark.circle.fill" : "circle.dashed")
-                    .foregroundColor(flow.diskAccessGranted ? DesignTokens.Accent.success : .white.opacity(DesignTokens.Text.tertiary))
-                    .accessibilityHidden(true)
-                Text(flow.diskAccessGranted ? "Allowed" : "Not allowed yet")
-                    .font(.appMono(size: 12, weight: .semibold))
-                    .foregroundColor(.white.opacity(DesignTokens.Text.primary))
-            }
-            if !flow.diskAccessGranted {
-                GlassButton(label: "Open Full Disk Access", icon: "lock.open", tint: DesignTokens.Accent.primary, fitContent: true) {
-                    NSWorkspace.shared.open(BrowserSource.fullDiskAccessSettingsURL)
-                }
-                Text("Switch on Drop in the list, then come back here. If it stays off after you switch it on, reopen Drop.")
-                    .font(.appMono(size: 10.5))
-                    .foregroundColor(.white.opacity(DesignTokens.Text.tertiary))
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-        }
-        // Checked again when you come back from Settings, and once a second while this step is up.
-        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in flow.refreshDiskAccess() }
-        .onReceive(Timer.publish(every: 1, on: .main, in: .common).autoconnect()) { _ in flow.refreshDiskAccess() }
-    }
-
     // MARK: Step 3: sign-in
 
     private var ytdlpPath: String? { manager.ytdlpPath }
@@ -590,31 +539,6 @@ struct SetupOverlayView: View {
         }
     }
 
-    // MARK: Step 4: done
-
-    private var doneBody: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            summaryRow("Tools", value: essentialsReady ? "Ready" : "Still downloading", good: essentialsReady)
-            summaryRow("Full Disk Access", value: flow.diskAccessGranted ? "Allowed" : "Not allowed", good: flow.diskAccessGranted)
-            summaryRow("YouTube sign-in", value: flow.signInState == .signedIn ? flow.signInBrowser.label : "Not set up", good: flow.signInState == .signedIn)
-        }
-    }
-
-    private func summaryRow(_ name: String, value: String, good: Bool) -> some View {
-        HStack(spacing: 10) {
-            Image(systemName: good ? "checkmark.circle.fill" : "minus.circle")
-                .foregroundColor(good ? DesignTokens.Accent.success : .white.opacity(DesignTokens.Text.tertiary))
-                .accessibilityHidden(true)
-            Text(name)
-                .font(.appMono(size: 12, weight: .semibold))
-                .foregroundColor(.white.opacity(DesignTokens.Text.primary))
-            Spacer()
-            Text(value)
-                .font(.appMono(size: 11.5))
-                .foregroundColor(.white.opacity(DesignTokens.Text.secondary))
-        }
-    }
-
     // MARK: Footer
 
     private var footer: some View {
@@ -631,13 +555,11 @@ struct SetupOverlayView: View {
                         manager.ensureLatestTools()
                     }
                 }
-                GlassButton(label: essentialsReady ? "Continue" : "Setting up…", icon: "arrow.right",
-                            tint: DesignTokens.Accent.primary, fitContent: true, disabled: !essentialsReady) {
-                    flow.advance()
-                }
-            case .diskAccess:
-                GlassButton(label: flow.diskAccessGranted ? "Continue" : "Skip for Now", icon: "arrow.right",
-                            tint: flow.diskAccessGranted ? DesignTokens.Accent.primary : .white, fitContent: true) {
+                // The last step: once the tools are in, this is the way into the app.
+                GlassButton(label: !essentialsReady ? "Setting up…" : (flow.isPreview ? "Close Preview" : "Start Using Drop"),
+                            icon: essentialsReady ? "checkmark" : "arrow.right",
+                            tint: essentialsReady ? DesignTokens.Accent.success : DesignTokens.Accent.primary,
+                            fitContent: true, disabled: !essentialsReady) {
                     flow.advance()
                 }
             case .signIn:
@@ -646,11 +568,6 @@ struct SetupOverlayView: View {
                             tint: signedIn ? DesignTokens.Accent.primary : .white, fitContent: true) {
                     flow.leaveSignInStep(config: config)
                     flow.advance()
-                }
-            case .done:
-                GlassButton(label: flow.isPreview ? "Close Preview" : "Start Using Drop", icon: "checkmark",
-                            tint: DesignTokens.Accent.success, fitContent: true) {
-                    flow.finish()
                 }
             }
         }

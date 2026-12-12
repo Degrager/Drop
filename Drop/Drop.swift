@@ -31,6 +31,7 @@ struct ContentView: View {
     @StateObject private var config   = Config()
     /// The first-run setup screen (see SetupFlow); also opened from the app menu and the Dev tab.
     @ObservedObject private var setupFlow = SetupFlow.shared
+    @ObservedObject private var webSignIn = WebSignInFlow.shared
     @State private var urlText        = ""
     @State private var isDragging     = false
 
@@ -777,10 +778,12 @@ struct ContentView: View {
         }
         // The setup screen sits under the update UI, so an update found while it is open still shows.
         .overlay(SetupOverlayView(flow: setupFlow, manager: manager, config: config))
+        .overlay(WebSignInOverlayView(flow: webSignIn))
         .onAppear {
             setupFlow.presentIfNeeded(toolsInstalled: manager.ytdlpPath != nil && manager.ffmpegPath != nil)
             // Signing in through setup opens again whatever YouTube's sign-in gate had stopped.
             setupFlow.onSignedIn = { retryStoppedBySignIn() }
+            webSignIn.onSignedIn = { retryStoppedBySignIn() }
         }
         // The tools are checked again once launch's downloads land; if they are still missing then
         // (a dropped connection, a deleted file), the setup screen comes back for them.
@@ -2347,13 +2350,16 @@ struct ContentView: View {
                 // One way forward whatever stopped it (the gate, or a login macOS would not let Drop
                 // read): the setup screen's sign-in step. It also covers Full Disk Access.
                 if !p.analyzeFixes.isEmpty {
-                    chip("person.crop.circle", "Open Setup",
-                         help: "Opens setup so you can sign in to YouTube. Drop then opens this link again.") {
-                        setupFlow.presentSignIn()
+                    chip("person.crop.circle", "Sign in to YouTube",
+                         help: "This video is age-restricted, so YouTube needs a signed-in account. Drop opens it as soon as you're signed in.") {
+                        webSignIn.present()
                     }
                 }
-                chip("terminal", "Show in Log", help: "Show in Log") {
-                    withAnimation(.spring(response: 0.25)) { activeTab = .log }
+                // A card that only needs a sign-in offers just that: one clear thing to do.
+                if p.analyzeFixes.isEmpty {
+                    chip("terminal", "Show in Log", help: "Show in Log") {
+                        withAnimation(.spring(response: 0.25)) { activeTab = .log }
+                    }
                 }
                 Spacer(minLength: 0)
             }
@@ -2407,7 +2413,7 @@ struct ContentView: View {
     func fixActionLabel(_ action: FixAction) -> String {
         switch action {
         case .setCookieNone:       return "Set Cookie Source to None"
-        case .useBrowserCookies:   return "Open Setup"
+        case .useBrowserCookies:   return "Sign in to YouTube"
         case .openFolderPicker:    return "Choose Folder"
         case .openPrivacySecurity: return "Open Privacy & Security"
         case .openURL:             return "Search on YouTube"
@@ -2888,7 +2894,7 @@ struct ContentView: View {
                 // Full Disk Access read. (Signed-in requests also see a larger format list than
                 // anonymous ones -- YouTube omits its 4K+ streams from the anonymous list for some
                 // videos -- which is a small cost.) The download call applies the same rule.
-                let cookieBrowser = DispatchQueue.main.sync { self.config.browser }
+                let cookieBrowser = DispatchQueue.main.sync { self.config.cookieSource }
                 analyzeArgs += manager.jsRuntimeArgs
                 // Reuse a fresh cached info-json (written by a prior analyze of
                 // this exact URL within the TTL window) instead of re-resolving
@@ -2963,8 +2969,13 @@ struct ContentView: View {
                 // the cookie-blocked / sign-in failure handling below sees what the cookie run said.
                 if primary.output.isEmpty, cookieBrowser != .none,
                    SignInGate.detect(in: primary.stderr) != nil {
-                    guard let retry = runPrimaryAnalyze(analyzeArgs + cookieBrowser.cookieArgs) else { group.leave(); return }
+                    // Drop's own sign-in runs on a private copy of its cookie file; rotated cookies are kept.
+                    let cookieRun = CookieRun(source: cookieBrowser)
+                    guard let retry = runPrimaryAnalyze(analyzeArgs + cookieRun.args) else {
+                        cookieRun.finish(keepChanges: false); group.leave(); return
+                    }
                     primary = retry
+                    cookieRun.finish(keepChanges: !retry.output.isEmpty)
                 }
                 var analyzeTimedOut = primary.timedOut
                 var output = primary.output
@@ -3251,14 +3262,33 @@ struct ContentView: View {
                     preview = lp
                     manager.logFromBackground("Analyze failed (blocked, HTTP 403): \(url)")
                 } else if signInGate != nil || cookiesBlocked {
+                    // An age-restricted video still has a public title and thumbnail. Fetch them, so the card
+                    // says WHAT needs the sign-in instead of showing a bare link.
+                    var gatedTitle = ""
+                    var gatedThumbnail = ""
+                    if signInGate == .ageRestricted {
+                        let metaArgs = ["--ignore-config", "--ignore-no-formats-error", "--no-warnings", "--skip-download",
+                                        "--playlist-items", "1", "--impersonate", "chrome",
+                                        "--print", "%(title)s|||%(thumbnail)s"] + manager.jsRuntimeArgs + [url]
+                        guard let meta = runPrimaryAnalyze(metaArgs) else { group.leave(); return }
+                        let parts = meta.output.components(separatedBy: "|||")
+                        if parts.count >= 2 {
+                            let title = parts[0].trimmingCharacters(in: .whitespacesAndNewlines)
+                            let thumb = parts[1].trimmingCharacters(in: .whitespacesAndNewlines)
+                            gatedTitle = title == "NA" ? "" : title
+                            gatedThumbnail = thumb.hasPrefix("http") ? thumb : ""
+                        }
+                    }
                     var lp = LinkPreview(
-                        url: url, title: url, thumbnailURL: "",
+                        url: url, title: gatedTitle.isEmpty ? url : gatedTitle, thumbnailURL: gatedThumbnail,
                         hasVideo: false, duration: "",
                         mediaMode: .audioOnly
                     )
                     // A sign-in that did not work must not stay switched on: with unreadable cookies
                     // every later download would fail too. The chip below offers it again.
-                    if cookieBrowser != .none { DispatchQueue.main.async { self.config.browser = .none } }
+                    // (Drop's own sign-in is not a saved browser, and a signed-in account that YouTube still
+                    // refuses is not a broken login, so only a saved browser is switched off.)
+                    if cookieBrowser != .none && cookieBrowser != .drop { DispatchQueue.main.async { self.config.browser = .none } }
                     if cookiesBlocked {
                         if cookieBrowser == .safari {
                             lp.analyzeError = BrowserSource.fullDiskAccessNote
@@ -3273,7 +3303,8 @@ struct ContentView: View {
                         lp.analyzeError = manager.denoPath == nil && cookieBrowser == .none
                             ? "Drop is still downloading a helper YouTube needs. Try again soon."
                             : gate.summary(usingBrowser: cookieBrowser)
-                        lp.analyzeFixes = [.signIn]
+                        // Only the age check needs an account; the bot check has the card's Retry.
+                        lp.analyzeFixes = gate == .ageRestricted ? [.signIn] : []
                     }
                     preview = lp
                     manager.logFromBackground("Analyze failed for \(url) (cookies: \(cookieBrowser.rawValue)): \(Self.allStderrLines(primaryStderr == lastStderr ? lastStderr : primaryStderr + "\n" + lastStderr))")

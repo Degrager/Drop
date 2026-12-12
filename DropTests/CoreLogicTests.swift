@@ -790,3 +790,23 @@ final class DropSignInTests: XCTestCase {
         XCTAssertEqual(SetupFlow.Step.firstRun, [.welcome, .tools])
     }
 }
+
+@MainActor
+final class WebSignInFlowTests: XCTestCase {
+    func testTryWithoutSigningInClosesTheWindowAndTellsTheApp() {
+        let flow = WebSignInFlow.shared
+        var skipped = 0
+        flow.onSkip = { skipped += 1 }
+        defer { flow.onSkip = nil }
+        flow.present()
+        XCTAssertTrue(flow.isPresented)
+        flow.skip()
+        XCTAssertFalse(flow.isPresented)
+        XCTAssertEqual(skipped, 1)
+    }
+
+    func testTheExpiredSignInMessageStaysShort() {
+        XCTAssertLessThanOrEqual(SignInGate.ageRestricted.summary(usingBrowser: .drop).count, 80)
+        XCTAssertTrue(SignInGate.ageRestricted.summary(usingBrowser: .drop).contains("expired"))
+    }
+}

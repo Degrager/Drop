@@ -131,7 +131,7 @@ enum NetscapeCookies {
 final class WebSignInFlow: ObservableObject {
     static let shared = WebSignInFlow()
 
-    enum Phase: Equatable { case loading, ready, blocked, signedIn }
+    enum Phase: Equatable { case loading, ready, blocked, failed, signedIn }
 
     @Published private(set) var isPresented = false
     @Published private(set) var phase: Phase = .loading
@@ -142,6 +142,9 @@ final class WebSignInFlow: ObservableObject {
     @Published private(set) var session = UUID()
     /// Called once the login has been saved: the app opens again whatever was waiting for it.
     var onSignedIn: (() -> Void)?
+    /// Called when the user chooses to carry on without signing in: the app opens the waiting links again,
+    /// anonymously, so they can see for themselves what YouTube does.
+    var onSkip: (() -> Void)?
 
     func present() {
         guard !isPresented else { return }
@@ -154,6 +157,18 @@ final class WebSignInFlow: ObservableObject {
 
     func cancel() {
         withAnimation(.spring(response: 0.4)) { isPresented = false }
+    }
+
+    func skip() {
+        cancel()
+        onSkip?()
+    }
+
+    /// Safari fills in saved passwords and uses passkeys, which a window inside Drop cannot (both need
+    /// Apple entitlements that only the site's own apps and browsers get).
+    func useSafari() {
+        cancel()
+        SetupFlow.shared.presentSignIn()
     }
 
     fileprivate func pageChanged(host: String, title: String) {
@@ -218,6 +233,13 @@ struct WebSignInOverlayView: View {
                 .frame(height: 470)
                 .clipShape(RoundedRectangle(cornerRadius: DesignTokens.Radius.medium, style: .continuous))
             statusLine
+            HStack(spacing: 8) {
+                Spacer(minLength: 0)
+                GlassButton(label: "Use Safari Instead", icon: "safari", tint: .white, fitContent: true) { flow.useSafari() }
+                    .help("Safari can fill in your saved passwords and use passkeys. Drop then reads the sign-in from Safari, which needs Full Disk Access.")
+                GlassButton(label: "Try Without Signing In", icon: "forward.end", tint: .white, fitContent: true) { flow.skip() }
+                    .help("Closes this and opens the video again without a sign-in, so you can see what happens.")
+            }
         }
         .padding(22)
         .frame(width: 520)
@@ -236,12 +258,9 @@ struct WebSignInOverlayView: View {
             case .blocked:
                 Image(systemName: "exclamationmark.triangle.fill").accessibilityHidden(true)
                 Text("Google would not open its sign-in page here.")
-                Spacer(minLength: 8)
-                // The fallback: read the login from Safari or Firefox instead (the old way).
-                GlassButton(label: "Use Safari Instead", icon: "safari", tint: .white, fitContent: true) {
-                    flow.cancel()
-                    SetupFlow.shared.presentSignIn()
-                }
+            case .failed:
+                Image(systemName: "wifi.exclamationmark").accessibilityHidden(true)
+                Text("Couldn't reach Google. Check your internet connection.")
             case .signedIn:
                 Image(systemName: "checkmark.circle.fill").accessibilityHidden(true)
                 Text("Signed in. Opening your video…")
@@ -252,7 +271,7 @@ struct WebSignInOverlayView: View {
             }
         }
         .font(.appMono(size: 10.5))
-        .foregroundColor(flow.phase == .blocked ? DesignTokens.Accent.warning
+        .foregroundColor(flow.phase == .blocked || flow.phase == .failed ? DesignTokens.Accent.warning
                          : flow.phase == .signedIn ? DesignTokens.Accent.success
                          : .white.opacity(DesignTokens.Text.secondary))
     }
@@ -274,7 +293,7 @@ struct SignInWebView: NSViewRepresentable {
         let web = WKWebView(frame: .zero, configuration: configuration)
         web.navigationDelegate = context.coordinator
         context.coordinator.attach(to: web)
-        web.load(URLRequest(url: BrowserSource.youTubeSignInURL))
+        context.coordinator.begin(on: web)
         return web
     }
 
@@ -288,8 +307,24 @@ struct SignInWebView: NSViewRepresentable {
     final class Coordinator: NSObject, WKNavigationDelegate, WKHTTPCookieStoreObserver {
         private let flow: WebSignInFlow
         private weak var web: WKWebView?
+        /// Google is more suspicious of a browser it has never seen. The first attempt in a brand-new web
+        /// view often ended in "This browser may not be secure", while a second one in the same session
+        /// worked, so the session is warmed up on YouTube first, as a visitor coming from YouTube's own
+        /// Sign in button would be.
+        private enum Stage { case warmUp, signIn }
+        private var stage = Stage.warmUp
+        private var retriesLeft = 1
 
         init(flow: WebSignInFlow) { self.flow = flow }
+
+        func begin(on web: WKWebView) {
+            web.load(URLRequest(url: URL(string: "https://www.youtube.com/")!))
+        }
+
+        func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+            if (error as NSError).code == NSURLErrorCancelled { return }
+            flow.setPhase(.failed)
+        }
 
         func attach(to web: WKWebView) {
             self.web = web
@@ -303,11 +338,23 @@ struct SignInWebView: NSViewRepresentable {
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
             flow.pageChanged(host: webView.url?.host ?? "", title: webView.title ?? "")
+            if stage == .warmUp {
+                stage = .signIn
+                webView.load(URLRequest(url: BrowserSource.youTubeSignInURL))
+                return
+            }
             Task { @MainActor in
                 let text = (try? await webView.evaluateJavaScript("document.body ? document.body.innerText.slice(0, 800) : ''") as? String) ?? ""
                 let lowered = text.lowercased()
                 if lowered.contains("may not be secure") || lowered.contains("disallowed_useragent") || lowered.contains("couldn't sign you in") {
-                    flow.setPhase(.blocked)
+                    // Once, start the sign-in over without showing the error (what "Try again" does).
+                    if retriesLeft > 0 {
+                        retriesLeft -= 1
+                        flow.setPhase(.loading)
+                        webView.load(URLRequest(url: BrowserSource.youTubeSignInURL))
+                    } else {
+                        flow.setPhase(.blocked)
+                    }
                 } else {
                     flow.setPhase(.ready)
                 }

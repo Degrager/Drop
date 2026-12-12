@@ -507,7 +507,7 @@ enum SignInGate: Equatable {
         // The bot check is not about an account, so it never sends the user to sign in.
         case (.botCheck, _):          return "YouTube wants a human check first. Try again in a moment."
         case (.ageRestricted, .none): return "Age-restricted. YouTube only plays this for a signed-in account."
-        case (.ageRestricted, .drop): return "Age-restricted, and YouTube still won't play it for this account."
+        case (.ageRestricted, .drop): return "Age-restricted. Your sign-in may have expired, or this account can't view it."
         case (.ageRestricted, _):     return "Age-restricted. Sign in to YouTube in \(browser.label), then try again."
         }
     }

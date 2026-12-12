@@ -784,6 +784,7 @@ struct ContentView: View {
             // Signing in through setup opens again whatever YouTube's sign-in gate had stopped.
             setupFlow.onSignedIn = { retryStoppedBySignIn() }
             webSignIn.onSignedIn = { retryStoppedBySignIn() }
+            webSignIn.onSkip = { retryStoppedBySignIn(anonymous: true) }
         }
         // The tools are checked again once launch's downloads land; if they are still missing then
         // (a dropped connection, a deleted file), the setup screen comes back for them.
@@ -2311,7 +2312,9 @@ struct ContentView: View {
 
     /// Signed in through setup: opens again every link and download that YouTube's sign-in gate had
     /// stopped (a card with a fix on it is one the gate or an unreadable login stopped).
-    private func retryStoppedBySignIn() {
+    /// `anonymous`: "Try Without Signing In": the links are opened again with no login at all, even if there
+    /// is one, so the user can see for themselves what YouTube does.
+    private func retryStoppedBySignIn(anonymous: Bool = false) {
         let stopped = linkPreviews.filter { !$0.analyzeFixes.isEmpty }
         if !stopped.isEmpty {
             withAnimation(.spring(response: 0.35)) {
@@ -2323,9 +2326,9 @@ struct ContentView: View {
                     linkPreviews[idx].isPending = true
                 }
             }
-            analyzeURL(urls: stopped.map(\.url), ids: stopped.map(\.id))
+            analyzeURL(urls: stopped.map(\.url), ids: stopped.map(\.id), anonymous: anonymous)
         }
-        manager.retryDownloadsStoppedBySignIn(config: config)
+        if !anonymous { manager.retryDownloadsStoppedBySignIn(config: config) }
     }
 
     /// A failed analysis's way to the real reason: the capsule only has the short summary, the
@@ -2775,7 +2778,7 @@ struct ContentView: View {
     // freshly-generated UUIDs for any caller that hasn't been updated to
     // pass real placeholder ids (keeps this source-compatible), though
     // every current call site now passes the real ids.
-    func analyzeURL(urls urlsOverride: [String]? = nil, ids idsOverride: [UUID]? = nil) {
+    func analyzeURL(urls urlsOverride: [String]? = nil, ids idsOverride: [UUID]? = nil, anonymous: Bool = false) {
         let urls: [String]
         if let override = urlsOverride {
             urls = override
@@ -2894,7 +2897,7 @@ struct ContentView: View {
                 // Full Disk Access read. (Signed-in requests also see a larger format list than
                 // anonymous ones -- YouTube omits its 4K+ streams from the anonymous list for some
                 // videos -- which is a small cost.) The download call applies the same rule.
-                let cookieBrowser = DispatchQueue.main.sync { self.config.cookieSource }
+                let cookieBrowser = anonymous ? BrowserSource.none : DispatchQueue.main.sync { self.config.cookieSource }
                 analyzeArgs += manager.jsRuntimeArgs
                 // Reuse a fresh cached info-json (written by a prior analyze of
                 // this exact URL within the TTL window) instead of re-resolving

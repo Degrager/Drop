@@ -516,7 +516,20 @@ struct ContinuousCapsule: Shape {
 /// ring, and a slight press-scale. `isActive` keeps a control visibly lit
 /// even when not hovered (e.g. a selected chip); `disabled` dims it and
 /// blocks interaction entirely.
+/// A hover/press zoom for every glass control below a view, used where the default 4.5% grow would run
+/// past the edge of a clipping container (a full-width button inside a glass card). nil = the app default.
+private struct GlassScaleOverrideKey: EnvironmentKey {
+    static let defaultValue: (hover: CGFloat, press: CGFloat)? = nil
+}
+extension EnvironmentValues {
+    var glassScaleOverride: (hover: CGFloat, press: CGFloat)? {
+        get { self[GlassScaleOverrideKey.self] }
+        set { self[GlassScaleOverrideKey.self] = newValue }
+    }
+}
+
 struct GlassInteractive<Content: View>: View {
+    @Environment(\.glassScaleOverride) private var environmentScale
     var shape: GlassInteractiveShape = .capsule
     var tint: Color = .white
     var isActive: Bool = false
@@ -581,8 +594,9 @@ struct GlassInteractive<Content: View>: View {
         // a Core Animation ring, not a SwiftUI repeatForever (see PulsingRing).
         let pulsing = hovering && !pressing && !disabled && (!embedded || embeddedGlowStroke)
         let glowRadius: CGFloat = (!disabled && hovering) ? (pressing ? T.glowRadiusPress : T.glowRadiusHover) : 0
-        let scaleHoverAmt = scaleOverride?.hover ?? T.scaleHover
-        let scalePressAmt = scaleOverride?.press ?? T.scalePress
+        let effectiveScale = scaleOverride ?? environmentScale
+        let scaleHoverAmt = effectiveScale?.hover ?? T.scaleHover
+        let scalePressAmt = effectiveScale?.press ?? T.scalePress
 
         return Button(action: action) {
             content()

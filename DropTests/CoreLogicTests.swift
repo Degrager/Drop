@@ -810,3 +810,33 @@ final class WebSignInFlowTests: XCTestCase {
         XCTAssertTrue(SignInGate.ageRestricted.summary(usingBrowser: .drop).contains("expired"))
     }
 }
+
+final class DebugLogContentTests: XCTestCase {
+    func testTheSignInSummaryTellsYouWhatIsThereWithoutRevealingAnyCookieValue() throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("drop-summary-\(UUID().uuidString).txt")
+        DropCookieJar.overrideURL = file
+        defer { DropCookieJar.overrideURL = nil; try? FileManager.default.removeItem(at: file) }
+        XCTAssertEqual(DropCookieJar.summary(), "none")
+
+        let secret = "TOP-SECRET-COOKIE-VALUE-123"
+        let text = "# Netscape HTTP Cookie File\n"
+            + ".youtube.com\tTRUE\t/\tTRUE\t1893456000\tLOGIN_INFO\t\(secret)\n"
+            + ".google.com\tTRUE\t/\tTRUE\t1830000000\tSAPISID\t\(secret)\n"
+            + ".youtube.com\tTRUE\t/\tTRUE\t1830000000\tPREF\tx\n"
+        try text.write(to: file, atomically: true, encoding: .utf8)
+        let summary = DropCookieJar.summary()
+        XCTAssertTrue(summary.contains("3 cookies"), summary)
+        XCTAssertTrue(summary.contains(" to "), "two different login expiry dates: \(summary)")
+        XCTAssertFalse(summary.contains(secret))
+
+        try "# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t1830000000\tPREF\tx\n".write(to: file, atomically: true, encoding: .utf8)
+        XCTAssertTrue(DropCookieJar.summary().contains("NO login cookies"))
+    }
+
+    func testTheLaunchContextLinesDescribeTheMacAndTheNetwork() {
+        XCTAssertTrue(DownloadManager.systemSummary().hasPrefix("System: macOS "))
+        let network = DownloadManager.networkHints()
+        XCTAssertTrue(network.hasPrefix("Network: VPN-style tunnel "))
+        XCTAssertTrue(network.contains("system proxy"))
+    }
+}

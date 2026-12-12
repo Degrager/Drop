@@ -32,6 +32,27 @@ enum DropCookieJar {
         try fm.moveItem(at: temp, to: url)
     }
 
+    /// What the cookie file holds, for the log: how many cookies, and when the login ones run out. Never any value.
+    nonisolated static func summary() -> String {
+        guard let text = try? String(contentsOf: url, encoding: .utf8) else { return "none" }
+        let loginNames: Set<String> = ["SAPISID", "__Secure-3PAPISID", "__Secure-3PSID", "LOGIN_INFO"]
+        var count = 0
+        var expiries: [Int] = []
+        for rawLine in text.split(whereSeparator: \.isNewline) {
+            var line = Substring(rawLine)
+            if line.hasPrefix("#HttpOnly_") { line = line.dropFirst("#HttpOnly_".count) } else if line.hasPrefix("#") { continue }
+            let fields = line.split(separator: "\t", omittingEmptySubsequences: false)
+            guard fields.count >= 7 else { continue }
+            count += 1
+            if loginNames.contains(String(fields[5])), let expiry = Int(fields[4]) { expiries.append(expiry) }
+        }
+        guard let first = expiries.min(), let last = expiries.max() else { return "Drop's file has \(count) cookies but NO login cookies" }
+        let day = ISO8601DateFormatter()
+        day.formatOptions = [.withFullDate]
+        let (a, b) = (day.string(from: Date(timeIntervalSince1970: TimeInterval(first))), day.string(from: Date(timeIntervalSince1970: TimeInterval(last))))
+        return "Drop login present (\(count) cookies, login cookies expire \(a == b ? a : "\(a) to \(b)"))"
+    }
+
     nonisolated static func delete() {
         lock.lock(); defer { lock.unlock() }
         try? FileManager.default.removeItem(at: url)
@@ -93,7 +114,11 @@ final class YouTubeAccount: ObservableObject {
     static let shared = YouTubeAccount()
     @Published private(set) var isSignedIn = DropCookieJar.exists
     func refresh() { isSignedIn = DropCookieJar.exists }
-    func signOut() { DropCookieJar.delete(); refresh() }
+    func signOut() {
+        DropCookieJar.delete()
+        DropLog.write("YouTube sign-in cleared")
+        refresh()
+    }
 }
 
 /// The cookies in yt-dlp's file format (Netscape), limited to Google and YouTube.
@@ -148,6 +173,7 @@ final class WebSignInFlow: ObservableObject {
 
     func present() {
         guard !isPresented else { return }
+        DropLog.write("Sign-in window: opened")
         phase = .loading
         pageHost = ""
         pageTitle = ""
@@ -159,7 +185,13 @@ final class WebSignInFlow: ObservableObject {
         withAnimation(.spring(response: 0.4)) { isPresented = false }
     }
 
+    func userCancelled() {
+        DropLog.write("Sign-in window: cancelled")
+        cancel()
+    }
+
     func skip() {
+        DropLog.write("Sign-in window: Try Without Signing In")
         cancel()
         onSkip?()
     }
@@ -167,6 +199,7 @@ final class WebSignInFlow: ObservableObject {
     /// Safari fills in saved passwords and uses passkeys, which a window inside Drop cannot (both need
     /// Apple entitlements that only the site's own apps and browsers get).
     func useSafari() {
+        DropLog.write("Sign-in window: Use Safari Instead")
         cancel()
         SetupFlow.shared.presentSignIn()
     }
@@ -177,13 +210,20 @@ final class WebSignInFlow: ObservableObject {
     }
 
     fileprivate func setPhase(_ new: Phase) {
-        if phase != .signedIn { phase = new }
+        if phase != .signedIn {
+            if new != phase && (new == .blocked || new == .failed) { DropLog.write("Sign-in window: \(new == .blocked ? "Google refused the page (\"browser may not be secure\")" : "could not reach Google")") }
+            phase = new
+        }
     }
 
     /// The web view found a signed-in session: save it, show "Signed in", close, and carry on.
     fileprivate func complete(with cookies: [HTTPCookie]) {
         guard phase != .signedIn else { return }
-        do { try DropCookieJar.write(NetscapeCookies.make(from: cookies)) } catch { setPhase(.blocked); return }
+        do { try DropCookieJar.write(NetscapeCookies.make(from: cookies)) } catch {
+            DropLog.write("Sign-in window: could not save the login (\(error.localizedDescription))")
+            setPhase(.blocked); return
+        }
+        DropLog.write("Sign-in window: signed in. YouTube sign-in: \(DropCookieJar.summary())")
         phase = .signedIn
         YouTubeAccount.shared.refresh()
         Task { @MainActor in
@@ -225,7 +265,7 @@ struct WebSignInOverlayView: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer(minLength: 8)
-                GlassButton(label: "Cancel", icon: "xmark", tint: .white, fitContent: true) { flow.cancel() }
+                GlassButton(label: "Cancel", icon: "xmark", tint: .white, fitContent: true) { flow.userCancelled() }
             }
             SignInWebView(flow: flow)
                 .id(flow.session)
@@ -349,6 +389,7 @@ struct SignInWebView: NSViewRepresentable {
                 if lowered.contains("may not be secure") || lowered.contains("disallowed_useragent") || lowered.contains("couldn't sign you in") {
                     // Once, start the sign-in over without showing the error (what "Try again" does).
                     if retriesLeft > 0 {
+                        DropLog.write("Sign-in window: Google said the browser may not be secure, starting the sign-in over once")
                         retriesLeft -= 1
                         flow.setPhase(.loading)
                         webView.load(URLRequest(url: BrowserSource.youTubeSignInURL))

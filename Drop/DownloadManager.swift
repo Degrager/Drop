@@ -5,6 +5,7 @@ import UniformTypeIdentifiers
 import QuickLookThumbnailing
 import CryptoKit
 import Sparkle
+import CFNetwork
 
 // MARK: - Download Manager
 
@@ -27,6 +28,12 @@ final class Locked<Value>: @unchecked Sendable {
         set { lock.lock(); stored = newValue; lock.unlock() }
     }
     func mutate(_ change: (inout Value) -> Void) { lock.lock(); change(&stored); lock.unlock() }
+}
+
+/// A way for code that has no download manager to hand (the sign-in window, setup) to write to the app's log.
+enum DropLog {
+    nonisolated(unsafe) static var sink: (@Sendable (String) -> Void)?
+    static func write(_ line: String) { sink?(line) }
 }
 
 @MainActor
@@ -255,6 +262,12 @@ class DownloadManager: ObservableObject {
         // and essential context for reading the rest of a log someone else sends in.
         let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"
         appendLog("Drop \(currentAppVersion) (build \(build))")
+        DropLog.sink = { [weak self] line in self?.logFromBackground(line) }
+        // Context a log needs to be useful when someone else sends it in: what machine, what network, and
+        // whether the YouTube sign-in exists (never its contents).
+        appendLog(Self.systemSummary())
+        appendLog(Self.networkHints())
+        appendLog("YouTube sign-in: \(DropCookieJar.summary()); saved browser: \(UserDefaults.standard.string(forKey: "browser") ?? "none")")
         checkDeps()
         requestNotificationPermission()
         // Both tools track nightly builds, so every launch makes sure the
@@ -445,6 +458,7 @@ class DownloadManager: ObservableObject {
             if let path = self.ffmpegPath {
                 ffRaw = runBin(path, ["-version"])
             } else { ffRaw = "" }
+            let denoVersion: String = self.denoPath.map { runBin($0, ["--version"]).components(separatedBy: "\n").first?.components(separatedBy: " (").first ?? "" } ?? ""
             let ffVersion = ffRaw.components(separatedBy: "\n").first
                 .flatMap { line -> String? in
                     // Stable releases report a plain "ffmpeg version 7.1.1 ...".
@@ -485,11 +499,59 @@ class DownloadManager: ObservableObject {
                 self.ffmpegVersion = ffVersion
                 self.ffmpegUpdateAvailable = false
                 self.checkingUpdates = false
+                let toolsLine = "Tools: yt-dlp \(ytVersion.isEmpty ? "MISSING" : ytVersion) · ffmpeg \(ffVersion.isEmpty ? "MISSING" : ffVersion) · "
+                    + (denoVersion.isEmpty ? "deno MISSING (YouTube extraction can fail without it)" : denoVersion)
+                if toolsLine != self.lastLoggedToolsLine {
+                    self.lastLoggedToolsLine = toolsLine
+                    self.appendLog(toolsLine)
+                }
                 if !ytVersion.isEmpty { UserDefaults.standard.set(ytVersion, forKey: "cachedYtdlpVersion") }
                 if !ffVersion.isEmpty { UserDefaults.standard.set(ffVersion, forKey: "cachedFfmpegVersion") }
                 completion?()
             }
         }
+    }
+
+    /// The last "Tools: ..." line written, so a re-check that finds the same tools does not repeat it.
+    private var lastLoggedToolsLine = ""
+
+    private nonisolated static func sysctlString(_ name: String) -> String? {
+        var size = 0
+        guard sysctlbyname(name, nil, &size, nil, 0) == 0, size > 0 else { return nil }
+        var buffer = [CChar](repeating: 0, count: size)
+        guard sysctlbyname(name, &buffer, &size, nil, 0) == 0 else { return nil }
+        return String(cString: buffer)
+    }
+
+    /// What Mac this is: enough to tell an Intel Mac, an old macOS or a small-memory machine apart in a log.
+    nonisolated static func systemSummary() -> String {
+        let v = ProcessInfo.processInfo.operatingSystemVersion
+        let memory = ProcessInfo.processInfo.physicalMemory / 1_073_741_824
+        return "System: macOS \(v.majorVersion).\(v.minorVersion).\(v.patchVersion), \(sysctlString("hw.machine") ?? "?"), \(sysctlString("hw.model") ?? "?"), \(memory) GB, locale \(Locale.current.identifier)"
+    }
+
+    /// Whether anything is likely to change how YouTube sees this Mac (a VPN-style tunnel or a system proxy). The
+    /// "confirm you're not a bot" check is decided mostly by the network address, so this is the first thing to look at.
+    nonisolated static func networkHints() -> String {
+        var tunnels: [String] = []
+        var list: UnsafeMutablePointer<ifaddrs>?
+        if getifaddrs(&list) == 0 {
+            var cursor = list
+            while let entry = cursor?.pointee {
+                let name = String(cString: entry.ifa_name)
+                if name.hasPrefix("utun"), let address = entry.ifa_addr,
+                   address.pointee.sa_family == UInt8(AF_INET), entry.ifa_flags & UInt32(IFF_UP) != 0, !tunnels.contains(name) {
+                    tunnels.append(name)
+                }
+                cursor = entry.ifa_next
+            }
+            freeifaddrs(list)
+        }
+        var proxy = false
+        if let settings = CFNetworkCopySystemProxySettings()?.takeRetainedValue() as? [String: Any] {
+            proxy = ["HTTPEnable", "HTTPSEnable", "SOCKSEnable"].contains { (settings[$0] as? Int) == 1 }
+        }
+        return "Network: VPN-style tunnel \(tunnels.isEmpty ? "none" : "UP (\(tunnels.joined(separator: ", ")))"), system proxy \(proxy ? "ON" : "off")"
     }
 
     private static let ytdlpAssetKey = "installedYtdlpAssetURL"
@@ -1528,6 +1590,10 @@ class DownloadManager: ObservableObject {
             // file it is given), cleaned up once the process ends.
             let cookieRun = CookieRun(source: useCookies ? config.cookieSource : .none)
             ytArgs += cookieRun.args
+            let usedCachedInfo = ytArgs.contains("--load-info-json")
+            let freeSpace = (try? URL(fileURLWithPath: outputDir).resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?
+                .volumeAvailableCapacityForImportantUsage.map { ByteCountFormatter.string(fromByteCount: $0, countStyle: .file) } ?? "?"
+            self.logFromBackground("Download options: sign-in \(useCookies ? "USED (\(config.cookieSource.label))" : "not used"), cached info \(usedCachedInfo ? "yes" : "no"), free space \(freeSpace)")
             // Drop's own ffmpeg lives in Application Support, not beside yt-dlp and not on PATH.
             // Without this yt-dlp only found one on a Mac that happened to have Homebrew's, and
             // everyone else got "Postprocessing: ffmpeg not found" (or unmerged video and audio).
@@ -1735,8 +1801,10 @@ class DownloadManager: ObservableObject {
             outputThread.start()
 
             do {
+                let runStarted = Date()
                 try proc.run()
                 proc.waitUntilExit()
+                self.logFromBackground("Download: yt-dlp exited \(proc.terminationStatus) after \(String(format: "%.1f", Date().timeIntervalSince(runStarted)))s")
                 cookieRun.finish(keepChanges: proc.terminationStatus == 0)
                 // The reader thread may still be draining what yt-dlp wrote last, including the
                 // final ERROR line the failure message and the 403 retry look for. Wait for it to

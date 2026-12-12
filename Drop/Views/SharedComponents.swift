@@ -1068,7 +1068,10 @@ struct LogView: View {
     private func exportLog() {
         let panel = NSSavePanel()
         panel.title = "Export Log"
-        panel.nameFieldStringValue = "drop-log.txt"
+        let stamp = DateFormatter()
+        stamp.locale = Locale(identifier: "en_US_POSIX")
+        stamp.dateFormat = "yyyy-MM-dd-HHmmss"
+        panel.nameFieldStringValue = "drop-log-\(stamp.string(from: Date())).txt"
         panel.allowedContentTypes = [.plainText]
         panel.begin { response in
             guard response == .OK, let url = panel.url else { return }

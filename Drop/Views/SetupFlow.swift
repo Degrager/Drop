@@ -82,6 +82,7 @@ final class SetupFlow: ObservableObject {
     }
 
     func present(toolsOnly: Bool = false) {
+        DropLog.write("Setup: shown\(toolsOnly ? " (tools only: some were missing)" : "")")
         stopPreview()
         isPreview = false
         self.toolsOnly = toolsOnly
@@ -150,6 +151,7 @@ final class SetupFlow: ObservableObject {
     }
 
     func finish() {
+        DropLog.write("Setup: finished\(isPreview ? " (preview)" : "")")
         stopPreview()
         // Closing the sign-in-only screen is not finishing setup.
         if !isPreview && !signInOnly { UserDefaults.standard.set(Self.currentVersion, forKey: Self.completedVersionKey) }

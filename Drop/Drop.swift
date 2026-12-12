@@ -2923,7 +2923,8 @@ struct ContentView: View {
                 // the card was cancelled (while launching, or while yt-dlp ran) -- the caller then
                 // does `group.leave(); return`. Used for the anonymous attempt and, if YouTube's
                 // sign-in gate stops that one, for the identical cookie-carrying retry.
-                func runPrimaryAnalyze(_ args: [String]) -> (output: String, stderr: String, status: Int32, timedOut: Bool)? {
+                func runPrimaryAnalyze(_ args: [String], label: String) -> (output: String, stderr: String, status: Int32, timedOut: Bool)? {
+                    let started = Date()
                     let proc = Process()
                     proc.executableURL = URL(fileURLWithPath: ytdlp)
                     proc.arguments = args
@@ -2963,9 +2964,11 @@ struct ContentView: View {
                     if wasCancelled { return nil }
                     let out = String(data: outData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                     let err = String(data: errData.value, encoding: .utf8) ?? ""
+                    manager.logFromBackground("Analyze [\(label)]: exit \(proc.terminationStatus) after \(String(format: "%.1f", Date().timeIntervalSince(started)))s\(timedOut ? ", timed out" : "")\(out.isEmpty ? ", no output" : "")")
                     return (out, err, proc.terminationStatus, timedOut)
                 }
-                guard var primary = runPrimaryAnalyze(analyzeArgs) else { group.leave(); return }
+                if reusedCachePath != nil { manager.logFromBackground("Analyze: reusing the cached lookup for this link") }
+                guard var primary = runPrimaryAnalyze(analyzeArgs, label: anonymous ? "no login (Try Without Signing In)" : "anonymous") else { group.leave(); return }
                 // Anonymous attempt stopped by the sign-in gate and a browser is saved: run the
                 // same command again WITH its cookies. This is the only analyze run that reads
                 // browser cookies; its output and stderr replace the anonymous attempt's, so
@@ -2974,7 +2977,8 @@ struct ContentView: View {
                    SignInGate.detect(in: primary.stderr) != nil {
                     // Drop's own sign-in runs on a private copy of its cookie file; rotated cookies are kept.
                     let cookieRun = CookieRun(source: cookieBrowser)
-                    guard let retry = runPrimaryAnalyze(analyzeArgs + cookieRun.args) else {
+                    manager.logFromBackground("Analyze: YouTube \(SignInGate.detect(in: primary.stderr) == .botCheck ? "bot check" : "age restriction") stopped the anonymous attempt, retrying signed in (\(cookieBrowser.label))")
+                    guard let retry = runPrimaryAnalyze(analyzeArgs + cookieRun.args, label: "signed in (\(cookieBrowser.label))") else {
                         cookieRun.finish(keepChanges: false); group.leave(); return
                     }
                     primary = retry
@@ -3273,7 +3277,7 @@ struct ContentView: View {
                         let metaArgs = ["--ignore-config", "--ignore-no-formats-error", "--no-warnings", "--skip-download",
                                         "--playlist-items", "1", "--impersonate", "chrome",
                                         "--print", "%(title)s|||%(thumbnail)s"] + manager.jsRuntimeArgs + [url]
-                        guard let meta = runPrimaryAnalyze(metaArgs) else { group.leave(); return }
+                        guard let meta = runPrimaryAnalyze(metaArgs, label: "title lookup") else { group.leave(); return }
                         let parts = meta.output.components(separatedBy: "|||")
                         if parts.count >= 2 {
                             let title = parts[0].trimmingCharacters(in: .whitespacesAndNewlines)
@@ -3310,7 +3314,10 @@ struct ContentView: View {
                         lp.analyzeFixes = gate == .ageRestricted ? [.signIn] : []
                     }
                     preview = lp
-                    manager.logFromBackground("Analyze failed for \(url) (cookies: \(cookieBrowser.rawValue)): \(Self.allStderrLines(primaryStderr == lastStderr ? lastStderr : primaryStderr + "\n" + lastStderr))")
+                    let gateName = signInGate.map { $0 == .botCheck ? "bot check" : "age restriction" } ?? "none"
+                    manager.logFromBackground("Analyze failed for \(url) (sign-in: \(cookieBrowser == .none ? "none" : cookieBrowser.label), gate: \(gateName)): \(Self.allStderrLines(primaryStderr == lastStderr ? lastStderr : primaryStderr + "\n" + lastStderr))")
+                    // The bot check is decided mostly by the network address, so record what the network looks like right now.
+                    if signInGate == .botCheck { manager.logFromBackground(DownloadManager.networkHints()) }
                 } else if analyzeTimedOut {
                     // The watchdog killed a hung yt-dlp process -- distinct from every other
                     // empty-output case below so the card (and the Log tab) say what actually

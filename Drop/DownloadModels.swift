@@ -81,6 +81,11 @@ struct Download: Identifiable {
     /// click, while still capping it so a truly dead/blocked URL doesn't
     /// loop forever. Reset is not needed -- each Download is one-shot.
     var autoRetryCount: Int = 0
+    /// Set once YouTube's sign-in gate has stopped the anonymous attempt and Drop restarted the
+    /// download with the saved browser's cookies. Downloads start without cookies (reading a
+    /// Chromium browser's cookies makes macOS ask for the login keychain password), and this
+    /// flag caps the cookie retry at one per attempt chain. A manual Retry clears it.
+    var retriedWithCookies: Bool = false
 
     // Input/output chip rows — mirrors Convert's paired-row layout exactly so
     // the two tabs read the same way: length+size first (gray/white), then

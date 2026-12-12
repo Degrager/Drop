@@ -971,6 +971,7 @@ class DownloadManager: ObservableObject {
             downloads[idx].fixHint = nil
             downloads[idx].fixAction = .none
             downloads[idx].logs = []
+            downloads[idx].retriedWithCookies = false
             startDownload(index: idx, config: config)
         }
     }
@@ -1406,6 +1407,9 @@ class DownloadManager: ObservableObject {
         let sourceVideoCodec = downloads[idx].snapshot.sourceVideoCodec
         let reencodeCodec = downloads[idx].reencodeCodec
         let isPlaylist   = downloads[idx].isPlaylist
+        // Anonymous first: the saved browser's cookies are only used once the sign-in gate has
+        // stopped an attempt without them (see the failure handling below).
+        let useCookies   = downloads[idx].retriedWithCookies && config.browser != .none
         // Real analyzed title when available (set from the Analyze
         // snapshot in add()); falls back to being literally equal to the
         // URL only on the "paste URLs, skip analyze" path, which is the
@@ -1518,7 +1522,7 @@ class DownloadManager: ObservableObject {
                 ytArgs += ["--load-info-json", cachedInfoJSON]
             }
 
-            ytArgs += config.browser.cookieArgs
+            if useCookies { ytArgs += config.browser.cookieArgs }
             // Drop's own ffmpeg lives in Application Support, not beside yt-dlp and not on PATH.
             // Without this yt-dlp only found one on a Mac that happened to have Homebrew's, and
             // everyone else got "Postprocessing: ffmpeg not found" (or unmerged video and audio).
@@ -1919,6 +1923,25 @@ class DownloadManager: ObservableObject {
                         )
                         self.history.add(entry)
                         self.startNextPending(after: idx)
+                    } else if config.browser != .none,
+                              self.readDownload(downloadID, { !$0.retriedWithCookies }) == true,
+                              SignInGate.detect(in: stderrOutput.value) != nil {
+                        // YouTube's sign-in gate stopped the anonymous attempt. Restart once with
+                        // the saved browser's cookies, without an error card in between. The flag
+                        // is set first, so this can never loop and a later 403 retry keeps it.
+                        self.withDownload(downloadID) {
+                            $0.retriedWithCookies = true
+                            $0.status = .downloading
+                            $0.progress = 0
+                            $0.activityText = "Signing in\u{2026}"
+                            $0.etaText = ""
+                            $0.lastKnownETA = nil
+                        }
+                        self.appendLog("Sign-in required: retrying with \(config.browser.label) cookies")
+                        DispatchQueue.main.async {
+                            guard let freshIdx = self.downloads.firstIndex(where: { $0.id == downloadID }) else { return }
+                            self.startDownload(index: freshIdx, config: config)
+                        }
                     } else {
                         var failTitle = ""
                         self.withDownload(downloadID) {
@@ -1986,7 +2009,16 @@ class DownloadManager: ObservableObject {
                                 .first(where: { $0.contains("ERROR") }) ?? String(stderrOutput.value.suffix(300))
                         }
                         self.withDownload(downloadID) { $0.errorMessage = errLine.isEmpty ? "Unknown error" : errLine }
-                        if isCookie {
+                        let cookiesUnreadable = self.readDownload(downloadID) { $0.retriedWithCookies } == true
+                            && ytdlpCookiesBlocked(stderrOutput.value)
+                        if cookiesUnreadable {
+                            let browser = config.browser
+                            self.withDownload(downloadID) {
+                                $0.errorMessage = "Couldn't read \(browser.label)'s sign-in. If macOS asked for your Mac's password, enter it and choose Always Allow, then try again."
+                                $0.fixHint = nil
+                                $0.fixAction = .useBrowserCookies
+                            }
+                        } else if isCookie {
                             self.withDownload(downloadID) {
                                 $0.fixHint = "Safari's cookie DB is locked by macOS."
                                 $0.fixAction = .setCookieNone

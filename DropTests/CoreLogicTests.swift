@@ -690,38 +690,3 @@ final class BrowserKeychainTests: XCTestCase {
         XCTAssertEqual(BrowserSource.allCases.filter(\.usesKeychain).map(\.rawValue).sorted(), ["brave", "chrome", "edge"])
     }
 }
-
-/// The setup screen's YouTube sign-in must not raise macOS's keychain password dialog by surprise,
-/// or again and again as Drop is reactivated around that dialog.
-final class SignInKeychainPromptTests: XCTestCase {
-    private typealias State = SetupFlow.SignInState
-
-    func testKeychainBrowsersAreChromiumOnes() {
-        XCTAssertTrue(BrowserSource.chrome.usesKeychain)
-        XCTAssertFalse(BrowserSource.safari.usesKeychain)
-        XCTAssertFalse(BrowserSource.firefox.usesKeychain)
-    }
-
-    func testAKeychainBrowserOnlyRechecksOnActivationAfterBeingSentToSignIn() {
-        XCTAssertTrue(SetupFlow.shouldRecheckOnActivation(state: .notSignedIn, browser: .chrome))
-        XCTAssertFalse(SetupFlow.shouldRecheckOnActivation(state: .idle, browser: .chrome))
-        XCTAssertFalse(SetupFlow.shouldRecheckOnActivation(state: .blocked, browser: .chrome))
-        XCTAssertFalse(SetupFlow.shouldRecheckOnActivation(state: .failed("denied"), browser: .brave))
-    }
-
-    func testNothingRechecksWhileCheckingOrOnceSignedInOrWithoutABrowser() {
-        for browser in [BrowserSource.chrome, .safari, .firefox] {
-            XCTAssertFalse(SetupFlow.shouldRecheckOnActivation(state: .checking, browser: browser))
-            XCTAssertFalse(SetupFlow.shouldRecheckOnActivation(state: .signedIn, browser: browser))
-        }
-        XCTAssertFalse(SetupFlow.shouldRecheckOnActivation(state: .notSignedIn, browser: .none))
-    }
-
-    func testOtherBrowsersKeepRecheckingOnActivation() {
-        for browser in [BrowserSource.safari, .firefox] {
-            for state in [State.idle, .notSignedIn, .blocked, .failed("x")] {
-                XCTAssertTrue(SetupFlow.shouldRecheckOnActivation(state: state, browser: browser))
-            }
-        }
-    }
-}

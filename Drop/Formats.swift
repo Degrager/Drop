@@ -523,6 +523,16 @@ enum SignInGate: Equatable {
 }
 
 extension BrowserSource {
+    /// Chromium-family browsers lock their cookies with a key kept in the login keychain ("Chrome Safe
+    /// Storage" and so on), so reading them makes macOS ask for the Mac's login password. Safari (which
+    /// needs Full Disk Access instead) and Firefox (whose cookies are not encrypted) never touch it.
+    var usesKeychain: Bool {
+        switch self {
+        case .chrome, .brave, .edge: return true
+        case .none, .safari, .firefox: return false
+        }
+    }
+
     /// YouTube's own sign-in page; Google sends a signed-in visitor straight on to YouTube.
     static let youTubeSignInURL = URL(string: "https://accounts.google.com/ServiceLogin?service=youtube&continue=https%3A%2F%2Fwww.youtube.com%2F")!
 

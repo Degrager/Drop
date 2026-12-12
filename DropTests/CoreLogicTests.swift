@@ -684,3 +684,9 @@ final class YouTubeSignInTests: XCTestCase {
         XCTAssertNil(BrowserSource.matching(bundleIdentifier: ""))
     }
 }
+
+final class BrowserKeychainTests: XCTestCase {
+    func testOnlyTheChromiumFamilyTouchesTheKeychain() {
+        XCTAssertEqual(BrowserSource.allCases.filter(\.usesKeychain).map(\.rawValue).sorted(), ["brave", "chrome", "edge"])
+    }
+}

@@ -2843,8 +2843,6 @@ struct ContentView: View {
                 // Single yt-dlp call: detect playlist + extract metadata in one pass.
                 // %(playlist_count)s is NA for single videos, an integer for playlists.
                 // --yes-playlist so yt-dlp doesn't refuse to print playlist_count.
-                let proc = Process()
-                proc.executableURL = URL(fileURLWithPath: ytdlp)
                 // Cache the full extracted info dict alongside the existing --print
                 // calls so a same-session Download can skip yt-dlp's full webpage +
                 // player-API + m3u8 resolution the second time (~9-10s measured on
@@ -2882,16 +2880,17 @@ struct ContentView: View {
                     "--write-info-json",
                     "-o", infoJSONCachePath
                 ]
-                // Authenticated requests see a materially larger format list than
-                // anonymous ones -- YouTube in particular omits its true 4K+
-                // streams from the anonymous list for many videos, which without
-                // this was capping sourceMaxHeight (and therefore the quality
-                // picker itself) at 1080p even when a signed-in browser session
-                // could see higher. The download call already applied this same
-                // cookie source (see ytArgs below); analyze never did, so the two
-                // steps were silently looking at two different format lists.
+                // Browser cookies are NOT part of the first attempt. Reading a Chromium
+                // browser's cookies (Chrome, Brave, Edge...) makes macOS ask for the login
+                // keychain password so yt-dlp can open "<Browser> Safe Storage", and doing that
+                // on every analyze prompted users constantly, on videos that never needed a
+                // sign-in. So the anonymous attempt runs first; only when YouTube's sign-in gate
+                // (age gate / "confirm you're not a bot") stops it do we run the SAME command
+                // again with the saved browser's cookies. Signed-in requests also see a larger
+                // format list than anonymous ones (YouTube omits its 4K+ streams from the
+                // anonymous list for some videos), but that is a small cost next to a keychain
+                // prompt per video. The download call applies the same cookie source (ytArgs).
                 let cookieBrowser = DispatchQueue.main.sync { self.config.browser }
-                analyzeArgs += cookieBrowser.cookieArgs
                 analyzeArgs += manager.jsRuntimeArgs
                 // Reuse a fresh cached info-json (written by a prior analyze of
                 // this exact URL within the TTL window) instead of re-resolving
@@ -2910,45 +2909,68 @@ struct ContentView: View {
                 } else {
                     analyzeArgs.append(url)
                 }
-                proc.arguments = analyzeArgs
                 var env = ProcessInfo.processInfo.environment
                 env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:\(env["PATH"] ?? "")"
-                proc.environment = env
-                let outPipe = Pipe()
-                let errPipe = Pipe()
-                proc.standardOutput = outPipe
-                proc.standardError  = errPipe
-                try? proc.run()
-                // Registered synchronously (not via main.async) so a Cancel that
-                // lands between run() and registration can't slip through:
-                // onCancelAnalyze finds no process to kill in that window, only
-                // records the id, and the old async registration then re-added
-                // the entry afterward -- letting this yt-dlp run to completion
-                // for a card that was already gone.
-                if !registerAnalyzeProcess(proc, cardID: cardID) { group.leave(); return }
-                let watchdog1 = startAnalyzeTimeoutWatchdog(for: proc)
-                // Read stderr concurrently to prevent pipe buffer deadlock.
-                // Captured (not discarded) so a persistent-block signal like
-                // HTTP 403 at analyze time can be detected and surfaced --
-                // previously this text was read and thrown away, so analyze
-                // failures were invisible.
-                let errData1 = Locked(Data())
-                let errSem = DispatchSemaphore(value: 0)
-                DispatchQueue.global().async {
-                    errData1.value = errPipe.fileHandleForReading.readDataToEndOfFile()
-                    errSem.signal()
+                let analyzeEnv = env
+                // Runs the primary analyze command with `args` and returns its result, or nil if
+                // the card was cancelled (while launching, or while yt-dlp ran) -- the caller then
+                // does `group.leave(); return`. Used for the anonymous attempt and, if YouTube's
+                // sign-in gate stops that one, for the identical cookie-carrying retry.
+                func runPrimaryAnalyze(_ args: [String]) -> (output: String, stderr: String, status: Int32, timedOut: Bool)? {
+                    let proc = Process()
+                    proc.executableURL = URL(fileURLWithPath: ytdlp)
+                    proc.arguments = args
+                    proc.environment = analyzeEnv
+                    let outPipe = Pipe()
+                    let errPipe = Pipe()
+                    proc.standardOutput = outPipe
+                    proc.standardError  = errPipe
+                    try? proc.run()
+                    // Registered synchronously (not via main.async) so a Cancel that
+                    // lands between run() and registration can't slip through:
+                    // onCancelAnalyze finds no process to kill in that window, only
+                    // records the id, and the old async registration then re-added
+                    // the entry afterward -- letting this yt-dlp run to completion
+                    // for a card that was already gone.
+                    if !registerAnalyzeProcess(proc, cardID: cardID) { return nil }
+                    let watchdog = startAnalyzeTimeoutWatchdog(for: proc)
+                    // Read stderr concurrently to prevent pipe buffer deadlock.
+                    // Captured (not discarded) so a persistent-block signal like
+                    // HTTP 403 at analyze time can be detected and surfaced --
+                    // previously this text was read and thrown away, so analyze
+                    // failures were invisible.
+                    let errData = Locked(Data())
+                    let errSem = DispatchSemaphore(value: 0)
+                    DispatchQueue.global().async {
+                        errData.value = errPipe.fileHandleForReading.readDataToEndOfFile()
+                        errSem.signal()
+                    }
+                    let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+                    proc.waitUntilExit()
+                    watchdog.workItem.cancel()
+                    let timedOut = watchdog.didTimeOut()
+                    errSem.wait()
+                    // Check if this URL was cancelled while we were waiting
+                    var wasCancelled = false
+                    DispatchQueue.main.sync { wasCancelled = self.analyzeProcesses[cardID] == nil }
+                    if wasCancelled { return nil }
+                    let out = String(data: outData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    let err = String(data: errData.value, encoding: .utf8) ?? ""
+                    return (out, err, proc.terminationStatus, timedOut)
                 }
-                let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
-                proc.waitUntilExit()
-                watchdog1.workItem.cancel()
-                var analyzeTimedOut = watchdog1.didTimeOut()
-                errSem.wait()
-                // Check if this URL was cancelled while we were waiting
-                var wasCancelled = false
-                DispatchQueue.main.sync { wasCancelled = self.analyzeProcesses[cardID] == nil }
-                if wasCancelled { group.leave(); return }
-                var output = String(data: outData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                var lastStderr = String(data: errData1.value, encoding: .utf8) ?? ""
+                guard var primary = runPrimaryAnalyze(analyzeArgs) else { group.leave(); return }
+                // Anonymous attempt stopped by the sign-in gate and a browser is saved: run the
+                // same command again WITH its cookies. This is the only analyze run that can
+                // touch the keychain; its output and stderr replace the anonymous attempt's, so
+                // the cookie-blocked / sign-in failure handling below sees what the cookie run said.
+                if primary.output.isEmpty, cookieBrowser != .none,
+                   SignInGate.detect(in: primary.stderr) != nil {
+                    guard let retry = runPrimaryAnalyze(analyzeArgs + cookieBrowser.cookieArgs) else { group.leave(); return }
+                    primary = retry
+                }
+                var analyzeTimedOut = primary.timedOut
+                var output = primary.output
+                var lastStderr = primary.stderr
 
                 // Fallback: if bestvideo* failed (audio-only source), retry with bestaudio.
                 // Skipped once the primary attempt already timed out -- retrying the same
@@ -2957,7 +2979,7 @@ struct ContentView: View {
                 // Kept: the fallback below runs WITHOUT cookies (so a blocked cookie file cannot break
                 // ordinary videos) and its error replaces this one, which can hide the real reason.
                 let primaryStderr = lastStderr
-                if !analyzeTimedOut && (proc.terminationStatus != 0 || output.isEmpty) {
+                if !analyzeTimedOut && (primary.status != 0 || output.isEmpty) {
                     let proc2 = Process()
                     proc2.executableURL = URL(fileURLWithPath: ytdlp)
                     var fallbackArgs = [

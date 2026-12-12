@@ -2965,11 +2965,7 @@ struct ContentView: View {
                 // the cookie-blocked / sign-in failure handling below sees what the cookie run said.
                 if primary.output.isEmpty, cookieBrowser != .none,
                    SignInGate.detect(in: primary.stderr) != nil {
-                    // Warnings stay on for this run: when the keychain refuses (Deny, a locked login
-                    // keychain) yt-dlp does not fail, it warns and carries on without cookies, and that
-                    // warning is the only way to tell a refusal from "not signed in".
-                    let cookieArgs = analyzeArgs.filter { $0 != "--no-warnings" } + cookieBrowser.cookieArgs
-                    guard let retry = runPrimaryAnalyze(cookieArgs) else { group.leave(); return }
+                    guard let retry = runPrimaryAnalyze(analyzeArgs + cookieBrowser.cookieArgs) else { group.leave(); return }
                     primary = retry
                 }
                 var analyzeTimedOut = primary.timedOut
@@ -3270,9 +3266,7 @@ struct ContentView: View {
                             lp.analyzeError = BrowserSource.fullDiskAccessNote
                             lp.analyzeFixes = [.openFullDiskAccess]
                         } else {
-                            lp.analyzeError = cookieBrowser.usesKeychain
-                                ? "Couldn't read \(cookieBrowser.label)'s sign-in. If macOS asked for your Mac's password, enter it and choose Always Allow."
-                                : "Couldn't read \(cookieBrowser.label)'s sign-in. macOS blocked its cookies."
+                            lp.analyzeError = "Couldn't read \(cookieBrowser.label)'s sign-in. macOS blocked its cookies."
                             lp.analyzeFixes = [.signIn]
                         }
                     } else if let gate = signInGate {

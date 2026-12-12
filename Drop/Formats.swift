@@ -585,16 +585,6 @@ enum YouTubeSignIn {
         return false
     }
 
-    /// yt-dlp does not fail when the keychain says no (Deny, a locked or missing login keychain): it prints
-    /// "find-generic-password failed" and "cannot decrypt v10 cookies: no key found", then carries on
-    /// WITHOUT the browser's cookies. The check has to read those warnings, or a refusal looks exactly
-    /// like "not signed in".
-    nonisolated static func keychainReadFailed(_ stderr: String) -> Bool {
-        let text = stderr.lowercased()
-        return text.contains("find-generic-password failed")
-            || (text.contains("cannot decrypt") && text.contains("no key found"))
-    }
-
     nonisolated static func check(browser: BrowserSource, ytdlpPath: String?) async -> Result {
         guard browser != .none else { return .notSignedIn }
         guard let ytdlpPath else { return .failed("yt-dlp isn't installed yet.") }
@@ -612,7 +602,7 @@ enum YouTubeSignIn {
         process.executableURL = URL(fileURLWithPath: ytdlpPath)
         // A one-result search: the cheapest run that still loads the browser's cookies and saves them on exit.
         process.arguments = browser.cookieArgs + ["--cookies", file.path, "--skip-download", "--flat-playlist",
-                                                  "--playlist-items", "1", "--socket-timeout", "15", "-q", "ytsearch1:test"]
+                                                  "--playlist-items", "1", "--socket-timeout", "15", "--no-warnings", "-q", "ytsearch1:test"]
         let errors = Pipe()
         process.standardError = errors
         process.standardOutput = FileHandle.nullDevice
@@ -620,8 +610,6 @@ enum YouTubeSignIn {
         let stderr = String(decoding: errors.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
         process.waitUntilExit()
 
-        // A refused keychain read leaves a cookie file with no login in it: say so, not "not signed in".
-        if keychainReadFailed(stderr) { return .blocked }
         if let text = try? String(contentsOf: file, encoding: .utf8) {
             return hasLoginCookies(in: text) ? .signedIn : .notSignedIn
         }
@@ -637,8 +625,7 @@ enum YouTubeSignIn {
 func ytdlpCookiesBlocked(_ stderr: String) -> Bool {
     let text = stderr.lowercased()
     guard text.contains("cookie") else { return false }
-    return ["operation not permitted", "permission denied", "keychain", "keyring", "could not find", "failed to decrypt", "unable to decrypt",
-            "cannot decrypt", "no key found"]
+    return ["operation not permitted", "permission denied", "keychain", "keyring", "could not find", "failed to decrypt", "unable to decrypt"]
         .contains { text.contains($0) }
 }
 
